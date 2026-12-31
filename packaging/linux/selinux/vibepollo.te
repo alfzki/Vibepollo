@@ -11,14 +11,12 @@ module vibepollo 1.0;
 
 require {
     type init_t;
-    type initrc_var_run_t;
     type user_tmp_t;
     type session_dbusd_tmp_t;
-    type xdm_var_run_t;
     type dri_device_t;
     type event_device_t;
+    type uhid_device_t;
     type device_t;
-    type var_lib_t;
     type var_run_t;
     type unconfined_service_t;
     type unconfined_t;
@@ -26,9 +24,7 @@ require {
     class file { getattr open read write create unlink rename setattr lock };
     class sock_file { getattr write create unlink };
     class unix_stream_socket { connectto getattr read write };
-    class unix_seqpacket_socket { connectto getattr read write };
     class chr_file { getattr ioctl map open read write };
-    class process { setcap setsched signal signull };
 }
 
 # Allow Vibepollo system units running under init_t to reach the active desktop
@@ -41,12 +37,15 @@ allow init_t session_dbusd_tmp_t:sock_file { getattr write };
 allow init_t unconfined_t:unix_stream_socket { connectto getattr read write };
 
 # Allow coordination sockets and state under /run/vibepollo and /run/vibeshine.
+# Linux maps both AF_UNIX SOCK_STREAM and SOCK_SEQPACKET to unix_stream_socket.
 allow init_t var_run_t:dir { add_name getattr open read remove_name search write };
 allow init_t var_run_t:file { create getattr lock open read rename setattr unlink write };
 allow init_t var_run_t:sock_file { create getattr unlink write };
-allow init_t init_t:unix_seqpacket_socket { connectto getattr read write };
+allow init_t init_t:unix_stream_socket { connectto getattr read write };
+allow init_t unconfined_service_t:unix_stream_socket { connectto getattr read write };
 
 # Allow DRM/KMS capture and virtual input devices (/dev/dri, /dev/uinput, /dev/uhid).
 allow init_t dri_device_t:chr_file { getattr ioctl map open read write };
 allow init_t event_device_t:chr_file { getattr ioctl open read write };
+allow init_t uhid_device_t:chr_file { getattr ioctl open read write };
 allow init_t device_t:chr_file { getattr ioctl open read write };
