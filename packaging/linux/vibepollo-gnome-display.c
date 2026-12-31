@@ -201,7 +201,11 @@ static bool query_mutter_state(GDBusConnection *bus, struct gnome_display_state 
   return ok;
 }
 
-static bool commit_mutter_state(GDBusConnection *bus, const struct gnome_display_state *state) {
+static bool commit_mutter_state(GDBusConnection *bus,
+                                const struct gnome_display_state *state,
+                                bool *stale_serial,
+                                bool log_error) {
+  if (stale_serial) *stale_serial = false;
   GVariantBuilder logical_builder;
   g_variant_builder_init(&logical_builder, G_VARIANT_TYPE("a(iiduba(ssa{sv}))"));
 
@@ -257,13 +261,30 @@ static bool commit_mutter_state(GDBusConnection *bus, const struct gnome_display
     G_DBUS_CALL_FLAGS_NO_AUTO_START, 4000, NULL, &error
   );
   if (!reply) {
-    fprintf(stderr, "vibepollo-gnome-display: applying config failed! %s\n",
-            error ? error->message : "unknown error");
+    const bool is_stale = error && error->message && strstr(error->message, "stale information") != NULL;
+    if (stale_serial) *stale_serial = is_stale;
+    if (log_error || !is_stale) {
+      fprintf(stderr, "vibepollo-gnome-display: applying config failed! %s\n",
+              error ? error->message : "unknown error");
+    }
     g_clear_error(&error);
     return false;
   }
   g_variant_unref(reply);
   return true;
+}
+
+static bool is_disable_action_for_missing_monitor(const struct gnome_display_state *state,
+                                                  const char *argument) {
+  if (!state || !argument || strncmp(argument, "output.", 7) != 0) return false;
+  const char *name_start = argument + 7;
+  const char *dot = strchr(name_start, '.');
+  if (!dot || dot == name_start || strcmp(dot + 1, "disable") != 0) return false;
+  const size_t len = (size_t) (dot - name_start);
+  if (len >= VIBEPOLLO_GNOME_ID_MAX) return false;
+  char connector[VIBEPOLLO_GNOME_ID_MAX] = {0};
+  memcpy(connector, name_start, len);
+  return gnome_safe_identifier(connector) && !gnome_find_monitor((struct gnome_display_state *) state, connector);
 }
 
 int main(int argc, char **argv) {
@@ -295,34 +316,53 @@ int main(int argc, char **argv) {
     g_object_unref(bus);
     return 1;
   }
-  if (!query_mutter_state(bus, state)) {
-    free(state);
-    g_object_unref(bus);
-    return 1;
-  }
 
   int status = 0;
   if (is_query) {
-    if (!gnome_write_kscreen_json(stdout, state) || fflush(stdout)) {
+    if (!query_mutter_state(bus, state) || !gnome_write_kscreen_json(stdout, state) || fflush(stdout)) {
       status = 1;
     }
   } else {
-    for (int i = 2; i < argc; ++i) {
-      if (!gnome_apply_argument(state, argv[i])) {
-        fprintf(stderr, "vibepollo-gnome-display: Unable to parse arguments: %s\n", argv[i]);
-        free(state);
-        g_object_unref(bus);
-        return 1;
+    const int max_attempts = 4;
+    status = 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+      if (attempt > 0) {
+        usleep(80000);
       }
-    }
-    if (!gnome_finalize_apply_state(state)) {
-      fprintf(stderr, "vibepollo-gnome-display: Invalid config.\n");
-      free(state);
-      g_object_unref(bus);
-      return 1;
-    }
-    if (!commit_mutter_state(bus, state)) {
-      status = 1;
+      if (!query_mutter_state(bus, state)) {
+        status = 1;
+        break;
+      }
+      bool parse_ok = true;
+      for (int i = 2; i < argc; ++i) {
+        if (!gnome_apply_argument(state, argv[i])) {
+          if (attempt > 0 && is_disable_action_for_missing_monitor(state, argv[i])) {
+            continue;
+          }
+          fprintf(stderr, "vibepollo-gnome-display: Unable to parse arguments: %s\n", argv[i]);
+          parse_ok = false;
+          break;
+        }
+      }
+      if (!parse_ok) {
+        status = 1;
+        break;
+      }
+      if (!gnome_finalize_apply_state(state)) {
+        fprintf(stderr, "vibepollo-gnome-display: Invalid config.\n");
+        status = 1;
+        break;
+      }
+      bool stale_serial = false;
+      const bool is_last = (attempt + 1 == max_attempts);
+      if (commit_mutter_state(bus, state, &stale_serial, is_last)) {
+        status = 0;
+        break;
+      }
+      if (!stale_serial) {
+        status = 1;
+        break;
+      }
     }
   }
 
