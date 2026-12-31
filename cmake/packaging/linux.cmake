@@ -137,6 +137,16 @@ else()
             target_link_libraries(vibepollo_display_observer PRIVATE ${WAYLAND_LIBRARIES})
             target_compile_definitions(vibepollo_session_broker PRIVATE VIBEPOLLO_HAVE_WAYLAND_OBSERVER=1)
         endif()
+        add_executable(vibepollo_gnome_display
+                "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-gnome-display.c")
+        set_target_properties(vibepollo_gnome_display PROPERTIES OUTPUT_NAME "vibepollo-gnome-display")
+        target_include_directories(vibepollo_gnome_display PRIVATE ${GIO_INCLUDE_DIRS})
+        target_link_libraries(vibepollo_gnome_display PRIVATE ${GIO_LIBRARIES} m)
+        add_executable(vibepollo_gnome_observer
+                "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-gnome-observer.c")
+        set_target_properties(vibepollo_gnome_observer PROPERTIES OUTPUT_NAME "vibepollo-gnome-observer")
+        target_include_directories(vibepollo_gnome_observer PRIVATE ${GIO_INCLUDE_DIRS})
+        target_link_libraries(vibepollo_gnome_observer PRIVATE ${GIO_LIBRARIES})
         add_executable(vibepollo_app_supervisor
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-app-supervisor.c")
         set_target_properties(vibepollo_app_supervisor PROPERTIES OUTPUT_NAME "vibepollo-app-supervisor")
@@ -234,8 +244,11 @@ else()
         endif()
         install(TARGETS vibepollo_session_exec vibepollo_app_supervisor
                 vibepollo_profile_import vibepollo_kwin_session_environment
-                vibepollo_provider_scan vibepollo_steam_launch vibepollo_display_power vibepollo_app_focus vibepollo_touch_map
+                vibepollo_provider_scan vibepollo_steam_launch vibepollo_display_power
+                vibepollo_gnome_display vibepollo_gnome_observer vibepollo_app_focus vibepollo_touch_map
                 RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
+        install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/selinux/vibepollo.te"
+                DESTINATION "${SUNSHINE_ASSETS_DIR}/selinux")
         if(TARGET vibepollo_display_observer)
             install(TARGETS vibepollo_display_observer
                     RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
@@ -291,10 +304,14 @@ else()
     endif()
 
     if(UDEV_FOUND)
-        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.rules"
-                DESTINATION "${UDEV_RULES_INSTALL_DIR}")
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.rules"
+                    DESTINATION "${UDEV_RULES_INSTALL_DIR}"
+                    RENAME "60-vibepollo.rules")
             install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/70-vibepollo-uinput.rules"
+                    DESTINATION "${UDEV_RULES_INSTALL_DIR}")
+        else()
+            install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.rules"
                     DESTINATION "${UDEV_RULES_INSTALL_DIR}")
         endif()
     endif()
@@ -312,8 +329,14 @@ else()
             install(FILES "${CMAKE_CURRENT_BINARY_DIR}/app-${PROJECT_FQDN}.service"
                     DESTINATION "${SYSTEMD_USER_UNIT_INSTALL_DIR}")
         endif()
-        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.conf"
-                DESTINATION "${SYSTEMD_MODULES_LOAD_DIR}")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.conf"
+                    DESTINATION "${SYSTEMD_MODULES_LOAD_DIR}"
+                    RENAME "60-vibepollo.conf")
+        else()
+            install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.conf"
+                    DESTINATION "${SYSTEMD_MODULES_LOAD_DIR}")
+        endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             install(FILES
                     "${CMAKE_CURRENT_BINARY_DIR}/vibeshine-vkms.service"
@@ -371,6 +394,8 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CPACK_RPM_USER_FILELIST
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-display-power"
+            "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-gnome-display"
+            "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-gnome-observer"
             "%attr(0755,root,root) ${CMAKE_INSTALL_FULL_BINDIR}/vibepollo"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-exec"
             "%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-broker"
@@ -441,6 +466,7 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
             x11-utils")
 set(CPACK_RPM_PACKAGE_REQUIRES "\
             ${CPACK_RPM_PLATFORM_PACKAGE_REQUIRES} \
+            /usr/bin/gdbus, \
             /usr/bin/pactl, \
             /usr/bin/parec, \
             /usr/bin/python3, \
@@ -454,7 +480,6 @@ set(CPACK_RPM_PACKAGE_REQUIRES "\
             iproute, \
             jq, \
             kmod, \
-            libkscreen, \
             make, \
             libopusenc >= 0.2.1, \
             libva >= 2.14.0, \
@@ -468,7 +493,7 @@ set(CPACK_RPM_PACKAGE_REQUIRES "\
             socat, \
             util-linux")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "dkms")
-set(CPACK_RPM_PACKAGE_SUGGESTS "dkms, gcc, kernel-devel")
+set(CPACK_RPM_PACKAGE_SUGGESTS "dkms, gcc, kernel-devel, libkscreen")
 if(VIBEPOLLO_DESKTOP_TRAY_PACKAGED)
     string(APPEND CPACK_DEBIAN_PACKAGE_RECOMMENDS ", python3-pyside6.qtwidgets")
     string(APPEND CPACK_RPM_PACKAGE_SUGGESTS ", python3-pyside6")

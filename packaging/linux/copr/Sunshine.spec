@@ -147,6 +147,7 @@ Requires: kmod
 Requires: iproute
 Requires: jq
 Requires: /usr/bin/python3
+Requires: /usr/bin/gdbus
 Requires: /usr/bin/pactl
 Requires: /usr/bin/parec
 Requires: /usr/bin/python3
@@ -167,7 +168,7 @@ Requires: libcap >= 2.22
 Requires: libcurl >= 7.0
 Requires: libdrm > 2.4.97
 Requires: libevdev >= 1.5.6
-Requires: libkscreen
+Suggests: libkscreen
 Requires: libopusenc >= 0.2.1
 Requires: libva >= 2.14.0
 Requires: libwayland-client >= 1.20.0

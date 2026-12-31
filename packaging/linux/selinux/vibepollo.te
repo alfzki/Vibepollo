@@ -1,0 +1,52 @@
+module vibepollo 1.0;
+
+# Minimal baseline SELinux policy module for Fedora Workstation (Enforcing)
+# allowing Vibepollo's systemd machine services (init_t) to coordinate over
+# /run/vibepollo, /run/vibeshine, and the bound desktop user's runtime sockets
+# (Wayland, session D-Bus, PipeWire) plus DRM/uinput/uhid device nodes.
+#
+# During live Fedora validation, collect any remaining AVC denials with:
+#   ausearch -m avc -ts recent | audit2allow -m vibepollo-local
+# and fold only verified minimal rules into this policy.
+
+require {
+    type init_t;
+    type initrc_var_run_t;
+    type user_tmp_t;
+    type session_dbusd_tmp_t;
+    type xdm_var_run_t;
+    type dri_device_t;
+    type event_device_t;
+    type device_t;
+    type var_lib_t;
+    type var_run_t;
+    type unconfined_service_t;
+    type unconfined_t;
+    class dir { getattr open read search write add_name remove_name };
+    class file { getattr open read write create unlink rename setattr lock };
+    class sock_file { getattr write create unlink };
+    class unix_stream_socket { connectto getattr read write };
+    class unix_seqpacket_socket { connectto getattr read write };
+    class chr_file { getattr ioctl map open read write };
+    class process { setcap setsched signal signull };
+}
+
+# Allow Vibepollo system units running under init_t to reach the active desktop
+# user's runtime directory (/run/user/$UID), D-Bus session socket, Wayland
+# socket, and Mutter's private Xauthority file after dropping UID.
+allow init_t user_tmp_t:dir { getattr open read search };
+allow init_t user_tmp_t:file { getattr open read };
+allow init_t user_tmp_t:sock_file { getattr write };
+allow init_t session_dbusd_tmp_t:sock_file { getattr write };
+allow init_t unconfined_t:unix_stream_socket { connectto getattr read write };
+
+# Allow coordination sockets and state under /run/vibepollo and /run/vibeshine.
+allow init_t var_run_t:dir { add_name getattr open read remove_name search write };
+allow init_t var_run_t:file { create getattr lock open read rename setattr unlink write };
+allow init_t var_run_t:sock_file { create getattr unlink write };
+allow init_t init_t:unix_seqpacket_socket { connectto getattr read write };
+
+# Allow DRM/KMS capture and virtual input devices (/dev/dri, /dev/uinput, /dev/uhid).
+allow init_t dri_device_t:chr_file { getattr ioctl map open read write };
+allow init_t event_device_t:chr_file { getattr ioctl open read write };
+allow init_t device_t:chr_file { getattr ioctl open read write };
