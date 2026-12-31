@@ -59,9 +59,26 @@ announce() {
 }
 
 valid_user() { [[ "$1" =~ ^[a-z_][a-z0-9_-]*$ ]]; }
-# Plasma Login Manager and SDDM both start the Plasma Wayland desktop through
-# the systemd user manager, which session readiness verifies unit by unit.
-desktop_service_supported() { [[ "$1" =~ ^(plasmalogin|plasmalogin-autologin|sddm|sddm-autologin)$ ]]; }
+is_gnome_backend() { [[ "$1" == gnome || "$1" == gnome-kms ]]; }
+# Plasma Login Manager and SDDM start Plasma/Hyprland Wayland desktops through
+# the systemd user manager. GNOME desktop sessions may also be started by GDM.
+desktop_service_supported() {
+  case "$desktop_backend" in
+    gnome|gnome-kms)
+      [[ "$1" =~ ^(gdm-password|gdm-autologin|gdm-fingerprint|gdm-smartcard|gdm-switchable-auth|plasmalogin|plasmalogin-autologin|sddm|sddm-autologin)$ ]]
+      ;;
+    *)
+      [[ "$1" =~ ^(plasmalogin|plasmalogin-autologin|sddm|sddm-autologin)$ ]]
+      ;;
+  esac
+}
+# Greeter support currently covers Plasma Login Manager; future GDM pre-login
+# streaming (user=gdm, service=gdm-launch-environment) plugs in here.
+greeter_session_supported() {
+  local observed_name=$1 observed_class=$2 observed_service=$3
+  [[ "$observed_name" == "$greeter_user" && "$observed_class" == greeter &&
+     "$observed_service" == plasmalogin-greeter ]]
+}
 valid_uid() { [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]; }
 valid_session_id() { [[ "$1" =~ ^[A-Za-z0-9_.-]+$ ]]; }
 valid_wayland_display() { [[ "$1" =~ ^wayland-[0-9]+$ ]]; }
@@ -80,8 +97,7 @@ classify_session_role() {
   if [[ "$observed_name" == "$desktop_user" && "$observed_user" == "$desktop_uid" &&
         "$observed_class" == user ]] && desktop_service_supported "$observed_service"; then
     candidate_role=desktop
-  elif [[ "$observed_name" == "$greeter_user" && "$observed_class" == greeter &&
-          "$observed_service" == plasmalogin-greeter ]]; then
+  elif greeter_session_supported "$observed_name" "$observed_class" "$observed_service"; then
     candidate_role=greeter
   else
     rejected_session="user=$observed_name class=$observed_class service=$observed_service"
@@ -146,7 +162,7 @@ read_settings() {
         desktop_user=$value
         ;;
       desktop_backend)
-        ((backend_seen == 0)) && [[ "$value" == kwin || "$value" == hyprland-kms ]] || return 1
+        ((backend_seen == 0)) && [[ "$value" == kwin || "$value" == hyprland-kms || "$value" == gnome || "$value" == gnome-kms ]] || return 1
         desktop_backend=$value
         backend_seen=1
         ;;
@@ -245,6 +261,28 @@ observe_active_session() {
     fi
     ((status == 0)) || return "$status"
     hyprland_bind_xdisplay
+  elif is_gnome_backend "$candidate_backend"; then
+    # Observe the GNOME Shell unit before requiring its environment/socket so
+    # a stopped compositor immediately revokes the old generation.
+    local invocation status
+    invocation=$(gnome_invocation) || return $?
+    if ! read_user_environment; then
+      gnome_observation_failed "$invocation"
+      return $?
+    fi
+    if candidate_compositor=$(gnome_invocation probe); then
+      status=0
+    else
+      status=$?
+    fi
+    if ((status == 1)); then
+      gnome_observation_failed "$invocation"
+      return $?
+    elif ((status == 4)); then
+      gnome_observation_failed "$candidate_compositor"
+      return $?
+    fi
+    ((status == 0)) || return "$status"
   fi
 }
 
@@ -253,6 +291,20 @@ hyprland_observation_failed() {
   local -A bound=()
   if read_session_record bound; then
     if [[ "${bound[backend]:-kwin}" != hyprland-kms ||
+          "${bound[session]:-}" != "$candidate_session" ||
+          "${bound[uid]:-}" != "$candidate_uid" ||
+          "${bound[compositor]:-}" != "$invocation"-* ]]; then
+      return 3
+    fi
+  fi
+  return 1
+}
+
+gnome_observation_failed() {
+  local invocation=$1
+  local -A bound=()
+  if read_session_record bound; then
+    if [[ "${bound[backend]:-kwin}" != "$candidate_backend" ||
           "${bound[session]:-}" != "$candidate_session" ||
           "${bound[uid]:-}" != "$candidate_uid" ||
           "${bound[compositor]:-}" != "$invocation"-* ]]; then
@@ -427,6 +479,82 @@ hyprland_invocation() {
   /usr/bin/printf '%s\n' "$invocation"
 }
 
+gnome_socket_peer_identity() {
+  # Bind Mutter's Wayland socket peer to the active GNOME Shell unit cgroup
+  # and process start time so restarts with a reused socket revoke the host.
+  socket_peer_identity "$candidate_runtime/$candidate_display" "$1"
+}
+
+gnome_unit_invocation() {
+  local unit=$1 mode=${2:-} properties line key value active='' substate='' pid='' invocation='' cgroup='' peer=''
+  local -A seen=()
+  properties=$(user_systemctl "$candidate_user" "$candidate_uid" "$candidate_gid" "$candidate_runtime" \
+    show "$unit" --property=ActiveState --property=SubState \
+    --property=MainPID --property=InvocationID --property=ControlGroup 2>/dev/null) || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *=* ]] || return 1
+    key=${line%%=*}; value=${line#*=}
+    [[ "$key" =~ ^(ActiveState|SubState|MainPID|InvocationID|ControlGroup)$ &&
+       -z ${seen[$key]:-} ]] || return 1
+    seen[$key]=1
+    case "$key" in
+      ActiveState) active=$value ;;
+      SubState) substate=$value ;;
+      MainPID) pid=$value ;;
+      InvocationID) invocation=$value ;;
+      ControlGroup) cgroup=$value ;;
+      *) return 1 ;;
+    esac
+  done <<<"$properties"
+  ((${#seen[@]} == 5)) && [[ "$substate" =~ ^[a-z][a-z-]*$ &&
+    "$pid" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  case "$active" in
+    inactive|failed|deactivating|activating) return 3 ;;
+    active) [[ "$substate" == running && "$pid" != 0 ]] || return 3 ;;
+    *) return 1 ;;
+  esac
+  [[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || return 1
+  if [[ "$mode" == probe ]]; then
+    [[ "$cgroup" == /user.slice/user-"$candidate_uid".slice/user@"$candidate_uid".service/*/"$unit" &&
+       "$cgroup" != *..* && "$cgroup" =~ ^[A-Za-z0-9_./@:-]+$ ]] || return 3
+    local peer_status
+    if peer=$(gnome_socket_peer_identity "$cgroup"); then
+      peer_status=0
+    else
+      peer_status=$?
+    fi
+    if ((peer_status != 0)); then
+      ((peer_status == 3)) && return 3
+      /usr/bin/printf '%s\n' "$invocation"
+      return 4
+    fi
+    [[ "$peer" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]] || return 3
+    invocation=$invocation-$peer
+  fi
+  /usr/bin/printf '%s\n' "$invocation"
+}
+
+gnome_invocation() {
+  # GNOME 49+ (including Fedora 45 / GNOME 51) runs org.gnome.Shell@user.service;
+  # GNOME 46-48 runs org.gnome.Shell@wayland.service. Check both fixed units.
+  local mode=${1:-} unit output status=0 saw_query_failure=0
+  for unit in org.gnome.Shell@user.service org.gnome.Shell@wayland.service; do
+    if output=$(gnome_unit_invocation "$unit" "$mode"); then
+      /usr/bin/printf '%s\n' "$output"
+      return 0
+    fi
+    status=$?
+    if ((status == 4)); then
+      /usr/bin/printf '%s\n' "$output"
+      return 4
+    elif ((status == 1)); then
+      saw_query_failure=1
+    fi
+  done
+  ((saw_query_failure)) && return 1
+  return 3
+}
+
 read_user_environment() {
   local environment line key value wayland='' socket_attributes
   candidate_display=''
@@ -459,6 +587,17 @@ read_user_environment() {
   if [[ "$candidate_role" == desktop && "$candidate_backend" == kwin ]]; then
     valid_xdisplay "$candidate_xdisplay" || return 1
     xauthority_is_private "$candidate_xauthority" || return 1
+  elif [[ "$candidate_role" == desktop ]] && is_gnome_backend "$candidate_backend"; then
+    # Mutter publishes DISPLAY and a private .mutter-Xwaylandauth.* file when
+    # Xwayland is active. Keep both when valid; otherwise stay Wayland-only.
+    if [[ -n "$candidate_xdisplay" && -n "$candidate_xauthority" ]] &&
+       valid_xdisplay "$candidate_xdisplay" &&
+       xauthority_is_private "$candidate_xauthority"; then
+      :
+    else
+      candidate_xdisplay=''
+      candidate_xauthority=''
+    fi
   else
     [[ "$candidate_role" != desktop || "$candidate_backend" != hyprland-kms ]] ||
       candidate_published_xdisplay=$candidate_xdisplay
@@ -473,6 +612,19 @@ probe_wayland() {
         "PATH=/usr/bin" "XDG_RUNTIME_DIR=$candidate_runtime" \
         "WAYLAND_DISPLAY=$candidate_display" /usr/bin/wayland-info >/dev/null 2>&1 || return 1
   [[ "$candidate_backend" != hyprland-kms ]] || return 0
+  if is_gnome_backend "$candidate_backend"; then
+    # Verify Mutter's DisplayConfig D-Bus service responds within the session
+    # boundary without relying on KDE's kscreen-doctor.
+    session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
+      /usr/bin/env -i "HOME=$candidate_home" "USER=$candidate_user" "LOGNAME=$candidate_user" \
+          "PATH=/usr/bin" "XDG_RUNTIME_DIR=$candidate_runtime" \
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=$candidate_runtime/bus" \
+          "WAYLAND_DISPLAY=$candidate_display" /usr/bin/gdbus call --session \
+          --dest org.gnome.Mutter.DisplayConfig \
+          --object-path /org/gnome/Mutter/DisplayConfig \
+          --method org.gnome.Mutter.DisplayConfig.GetCurrentState >/dev/null 2>&1
+    return $?
+  fi
   # KScreen output is controlled by the session account. Bound both its size
   # and execution time, and keep JSON parsing below the UID boundary.
   session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
@@ -496,7 +648,11 @@ probe_wayland() {
 }
 
 probe_x11() {
-  [[ "$candidate_role" == desktop && "$candidate_backend" == kwin ]] || return 0
+  if [[ "$candidate_role" == desktop ]] && is_gnome_backend "$candidate_backend"; then
+    [[ -n "$candidate_xdisplay" && -n "$candidate_xauthority" ]] || return 0
+  elif [[ "$candidate_role" != desktop || "$candidate_backend" != kwin ]]; then
+    return 0
+  fi
   session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
     /usr/bin/env -i "HOME=$candidate_home" "USER=$candidate_user" "LOGNAME=$candidate_user" \
         "PATH=/usr/bin" "XDG_RUNTIME_DIR=$candidate_runtime" "DISPLAY=$candidate_xdisplay" \
@@ -515,6 +671,9 @@ session_is_ready() {
   elif [[ "$candidate_backend" == hyprland-kms ]]; then
     user_unit_running graphical-session.target || return 1
     user_unit_running wayland-session@hyprland.desktop.target || return 1
+  elif is_gnome_backend "$candidate_backend"; then
+    user_unit_running graphical-session.target || return 1
+    user_unit_running gnome-session.target || return 1
   else
     user_unit_running plasma-workspace-wayland.target || return 1
     user_unit_running graphical-session.target || return 1
@@ -525,6 +684,8 @@ session_is_ready() {
   if [[ "$candidate_backend" == hyprland-kms ]]; then
     [[ $(hyprland_invocation probe) == "$candidate_compositor" ]] || return 1
     hyprland_bind_xdisplay
+  elif is_gnome_backend "$candidate_backend"; then
+    [[ $(gnome_invocation probe) == "$candidate_compositor" ]] || return 1
   fi
   probe_wayland && probe_x11
 }
@@ -641,7 +802,7 @@ read_session_record() {
   fi
   ((${#record[@]} == 14)) || return 1
   [[ "${record[backend]}" == kwin && -z "${record[compositor]}" ||
-     "${record[backend]}" == hyprland-kms && "${record[role]}" == desktop &&
+     ("${record[backend]}" == hyprland-kms || "${record[backend]}" == gnome || "${record[backend]}" == gnome-kms) && "${record[role]}" == desktop &&
      "${record[compositor]}" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ &&
      "${record[compositor]}" != 00000000000000000000000000000000-* ]] || return 1
   [[ "${record[generation]}" =~ ^[1-9][0-9]*$ ]]
@@ -1094,6 +1255,8 @@ candidate_still_active() {
   if [[ "$candidate_backend" == hyprland-kms ]]; then
     [[ $(hyprland_invocation probe) == "$expected_compositor" ]] || return 1
     hyprland_bind_xdisplay
+  elif is_gnome_backend "$candidate_backend"; then
+    [[ $(gnome_invocation probe) == "$expected_compositor" ]] || return 1
   fi
   [[ "$candidate_session" == "$expected_session" && "$candidate_user" == "$expected_user" &&
      "$candidate_uid" == "$expected_uid" && "$candidate_gid" == "$expected_gid" &&
@@ -1147,9 +1310,17 @@ reconcile_once() {
       return 0
     fi
     if ((observed_status == 3)); then
-      announce compositor-changed 'Hyprland compositor stopped or its trusted identity changed; revoked the old host generation'
+      if is_gnome_backend "$desktop_backend"; then
+        announce compositor-changed 'GNOME Shell compositor stopped or its trusted identity changed; revoked the old host generation'
+      else
+        announce compositor-changed 'Hyprland compositor stopped or its trusted identity changed; revoked the old host generation'
+      fi
     elif ((observed_status == 2)); then
-      announce unsupported-session "active graphical session is not the configured desktop or greeter ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by Plasma Login Manager or SDDM); host is off"
+      if is_gnome_backend "$desktop_backend"; then
+        announce unsupported-session "active graphical session is not the configured desktop ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by GDM, Plasma Login Manager, or SDDM); host is off"
+      else
+        announce unsupported-session "active graphical session is not the configured desktop or greeter ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by Plasma Login Manager or SDDM); host is off"
+      fi
     else
       announce no-session 'waiting for an authoritative local Wayland session'
     fi

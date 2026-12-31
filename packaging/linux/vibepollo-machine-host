@@ -70,7 +70,7 @@ read_desktop_user() {
     case "$key" in
       desktop_user) [[ -z "$selected" ]] || { fail 'multiple desktop users selected'; return 1; }; selected=$value ;;
       desktop_backend)
-        ((backend_seen == 0)) && [[ "$value" == kwin || "$value" == hyprland-kms ]] ||
+        ((backend_seen == 0)) && [[ "$value" == kwin || "$value" == hyprland-kms || "$value" == gnome || "$value" == gnome-kms ]] ||
           { fail 'invalid desktop backend'; return 1; }
         backend_seen=1
         ;;
@@ -686,12 +686,19 @@ load_session() {
   [[ "$account_name" == "$session_user" && "$account_uid" == "$session_uid" &&
      "$account_gid" == "$session_gid" && "$account_home" == "$session_home" ]] || fail 'session account does not match the trusted record'
   [[ "$session_backend" == kwin && -z "$session_compositor" ||
-     "$session_backend" == hyprland-kms && "$session_role" == desktop &&
+     ("$session_backend" == hyprland-kms || "$session_backend" == gnome || "$session_backend" == gnome-kms) && "$session_role" == desktop &&
      "$session_compositor" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ && "$session_compositor" != 00000000000000000000000000000000-* ]] ||
     fail 'invalid backend record'
   if [[ "$session_role" == desktop && "$session_backend" == kwin ]]; then
     [[ "$session_xdisplay" =~ ^:[0-9]+(\.[0-9]+)?$ && "$session_xauthority" == "$session_runtime"/* &&
        "$session_xauthority" != */../* && "$session_xauthority" != */.. ]] || fail 'desktop X11 record is invalid'
+  elif [[ "$session_backend" == gnome || "$session_backend" == gnome-kms ]]; then
+    # GNOME/Mutter publishes both DISPLAY and a private Xauthority when Xwayland
+    # is active; Wayland-only sessions leave both empty.
+    if [[ -n "$session_xdisplay" || -n "$session_xauthority" ]]; then
+      [[ "$session_xdisplay" =~ ^:[0-9]+(\.[0-9]+)?$ && "$session_xauthority" == "$session_runtime"/* &&
+         "$session_xauthority" != */../* && "$session_xauthority" != */.. ]] || fail 'GNOME X11 record is invalid'
+    fi
   elif [[ "$session_backend" == hyprland-kms ]]; then
     # Hyprland's Xwayland has no Xauthority; the controller binds its display.
     [[ ( -z "$session_xdisplay" || "$session_xdisplay" =~ ^:[0-9]+$ ) && -z "$session_xauthority" ]] ||
@@ -820,6 +827,12 @@ hyprland_host_overrides() {
   /usr/bin/printf '%s\n' 'capture=kms' 'virtual_display_mode=disabled'
 }
 
+gnome_kms_host_overrides() {
+  # Phase 1 GNOME backend captures existing physical SDR scanout via KMS
+  # without mutating Mutter display topology.
+  /usr/bin/printf '%s\n' 'capture=kms' 'virtual_display_mode=disabled'
+}
+
 build_machine_host_environment() {
   environment=("HOME=$machine_profile" "USER=$service_user" "LOGNAME=$service_user" "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin" "LANG=C.UTF-8" "SHELL=/bin/sh" \
     "XDG_CONFIG_HOME=/var/lib" "XDG_RUNTIME_DIR=/run/vibepollo/host" "VIBEPOLLO_MACHINE_HOST=1" \
@@ -871,6 +884,9 @@ run_host() {
   if [[ "$session_backend" == hyprland-kms ]]; then
     local override
     while IFS= read -r override; do overrides+=("$override"); done < <(hyprland_host_overrides)
+  elif [[ "$session_backend" == gnome-kms ]]; then
+    local override
+    while IFS= read -r override; do overrides+=("$override"); done < <(gnome_kms_host_overrides)
   fi
   if [[ "$session_role" == greeter ]]; then
     # The greeter has no interactive fallback, so pin the proven NVENC path on

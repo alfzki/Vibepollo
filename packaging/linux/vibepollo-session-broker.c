@@ -257,24 +257,48 @@ static bool hyprland_kms_identity(const struct session_identity *identity) {
   return !strcmp(identity->backend, "hyprland-kms") && !strcmp(identity->role, "desktop");
 }
 
-static bool valid_backend_identity(const struct session_identity *identity) {
-  if (!strcmp(identity->backend, "kwin")) return !identity->compositor[0];
-  const size_t length = strlen(identity->compositor);
-  if (!hyprland_kms_identity(identity) || length < 36 || identity->compositor[32] != '-' ||
-      !strncmp(identity->compositor, "00000000000000000000000000000000", 32)) return false;
+static bool gnome_kms_identity(const struct session_identity *identity) {
+  return !strcmp(identity->backend, "gnome-kms") && !strcmp(identity->role, "desktop");
+}
+
+static bool gnome_full_identity(const struct session_identity *identity) {
+  return !strcmp(identity->backend, "gnome") && !strcmp(identity->role, "desktop");
+}
+
+static bool is_gnome_identity(const struct session_identity *identity) {
+  return gnome_full_identity(identity) || gnome_kms_identity(identity);
+}
+
+static bool valid_compositor_identity(const char *compositor) {
+  const size_t length = strlen(compositor);
+  if (length < 36 || compositor[32] != '-' ||
+      !strncmp(compositor, "00000000000000000000000000000000", 32)) return false;
   for (size_t index = 0; index < 32; ++index) {
-    const char value = identity->compositor[index];
+    const char value = compositor[index];
     if (!isdigit((unsigned char) value) && (value < 'a' || value > 'f')) return false;
   }
   char numbers[64] = {0};
-  if (!copy_field(numbers, sizeof(numbers), identity->compositor + 33, false)) return false;
+  if (!copy_field(numbers, sizeof(numbers), compositor + 33, false)) return false;
   char *separator = strchr(numbers, '-');
   if (!separator) return false;
   *separator++ = 0;
   unsigned long pid = 0, start = 0;
-  if (!parse_number(numbers, 1, INT_MAX, &pid) || !parse_number(separator, 1, ULONG_MAX, &start)) return false;
-  // Hyprland's Xwayland has no Xauthority; the controller binds any display.
-  return !identity->xauthority[0];
+  return parse_number(numbers, 1, INT_MAX, &pid) && parse_number(separator, 1, ULONG_MAX, &start);
+}
+
+static bool valid_backend_identity(const struct session_identity *identity) {
+  if (!strcmp(identity->backend, "kwin")) return !identity->compositor[0];
+  if (hyprland_kms_identity(identity)) {
+    // Hyprland's Xwayland has no Xauthority; the controller binds any display.
+    return valid_compositor_identity(identity->compositor) && !identity->xauthority[0];
+  }
+  if (is_gnome_identity(identity)) {
+    // Mutter publishes both DISPLAY and a private Xauthority when Xwayland is
+    // active, or leaves both empty in a Wayland-only session.
+    return valid_compositor_identity(identity->compositor) &&
+           ((identity->x_display[0] != 0) == (identity->xauthority[0] != 0));
+  }
+  return false;
 }
 
 // systemd applies UnsetEnvironment= after --setenv; keep the bound display.
@@ -284,7 +308,10 @@ static const char *hyprland_unset_environment(const struct session_identity *ide
 }
 
 static bool validate_xauthority(const struct session_identity *identity) {
-  if (!identity->xauthority[0]) return !strcmp(identity->role, "greeter") || hyprland_kms_identity(identity);
+  if (!identity->xauthority[0]) {
+    return !strcmp(identity->role, "greeter") || hyprland_kms_identity(identity) ||
+           (is_gnome_identity(identity) && !identity->x_display[0]);
+  }
   if (!xauthority_path_is_confined(identity)) return false;
   struct stat attributes;
   return !lstat(identity->xauthority, &attributes) && S_ISREG(attributes.st_mode) &&
@@ -427,7 +454,8 @@ static bool load_identity(struct session_identity *identity, gid_t service_gid,
       snprintf(expected_runtime, sizeof(expected_runtime), "/run/user/%u", identity->uid) >= (int) sizeof(expected_runtime) ||
       strcmp(expected_runtime, identity->runtime) || !numeric_suffix(identity->wayland_display, "wayland-") ||
       (identity->x_display[0] && !valid_xdisplay(identity->x_display)) ||
-      (!strcmp(identity->role, "desktop") && !hyprland_kms_identity(identity) && (!identity->x_display[0] || !identity->xauthority[0])) ||
+      (!strcmp(identity->role, "desktop") && !hyprland_kms_identity(identity) &&
+       !is_gnome_identity(identity) && (!identity->x_display[0] || !identity->xauthority[0])) ||
       !groups_match_account(identity)) {
     errno = EPERM;
     return false;
@@ -1206,6 +1234,8 @@ static int exec_user_service(const struct session_identity *identity, const char
     arguments[index++] = "--property=RemainAfterExit=no";
     if (hyprland_kms_identity(identity)) {
       arguments[index++] = (char *) hyprland_unset_environment(identity);
+    } else if (is_gnome_identity(identity) && !identity->x_display[0]) {
+      arguments[index++] = "--property=UnsetEnvironment=DISPLAY XAUTHORITY";
     }
     arguments[index++] = "--unit";
     arguments[index++] = unit;
@@ -1336,6 +1366,31 @@ static bool hyprland_request_supported(const struct session_identity *identity, 
                                      !strcmp(operation, "lutris")));
 }
 
+static bool gnome_kms_request_supported(const struct session_identity *identity, const char *operation) {
+  return !strcmp(operation, "display-observe") || !strcmp(operation, "display-observe-events") ||
+         !strncmp(operation, "audio-", 6) || !strncmp(operation, "provider-", 9) ||
+         !strcmp(operation, "app") ||
+         // X11/Proton launches need Mutter's bound Xwayland display and Xauthority.
+         (identity->x_display[0] && identity->xauthority[0] &&
+          (!strcmp(operation, "steam") || !strcmp(operation, "steam-direct") ||
+           !strcmp(operation, "lutris")));
+}
+
+static bool gnome_full_request_supported(const struct session_identity *identity, const char *operation) {
+  // GNOME Shell does not expose KWin-style window scripting for managed focus
+  // or RTX HDR foreground probing. All display, power, observer, audio,
+  // provider, and app operations are supported; X11 game launchers require
+  // Mutter's bound Xwayland credentials.
+  if (!strcmp(operation, "managed-focus") || !strcmp(operation, "rtx-hdr-foreground")) {
+    return false;
+  }
+  if (!strcmp(operation, "steam") || !strcmp(operation, "steam-direct") ||
+      !strcmp(operation, "lutris") || !strcmp(operation, "lutris-wayland-hdr")) {
+    return identity->x_display[0] && identity->xauthority[0];
+  }
+  return true;
+}
+
 static int execute_request(int argc, char **argv,
                            const struct session_identity *identity,
                            gid_t service_gid) {
@@ -1427,6 +1482,18 @@ static int execute_request(int argc, char **argv,
     fprintf(stderr, "vibepollo-session-broker: Hyprland KMS supports existing physical SDR outputs and native Wayland apps; request '%s' is unsupported\n", argv[1]);
     return 126;
   }
+  if (gnome_kms_identity(identity) &&
+      (!gnome_kms_request_supported(identity, argv[1]) ||
+       (operation == STEAM_BIG_PICTURE && (!identity->x_display[0] || !identity->xauthority[0])))) {
+    fprintf(stderr, "vibepollo-session-broker: GNOME KMS supports existing physical SDR outputs and native Wayland apps; request '%s' is unsupported\n", argv[1]);
+    return 126;
+  }
+  if (gnome_full_identity(identity) &&
+      (!gnome_full_request_supported(identity, argv[1]) ||
+       (operation == STEAM_BIG_PICTURE && (!identity->x_display[0] || !identity->xauthority[0])))) {
+    fprintf(stderr, "vibepollo-session-broker: GNOME backend rejected unsupported request '%s'\n", argv[1]);
+    return 126;
+  }
 
   if (!drop_to_session(identity) || !validate_session_endpoints(identity) ||
       !validate_xauthority(identity)) {
@@ -1442,6 +1509,11 @@ static int execute_request(int argc, char **argv,
     }
     case DISPLAY_INHIBIT: {
       if(fcntl(DISPLAY_BORROW_LOCK_FD,F_SETFD,0)<0 || setenv(DISPLAY_BORROW_LOCK_ENV,"198",1))return 126;
+      if (gnome_full_identity(identity)) {
+        char *const arguments[] = {"vibepollo-display-power", "--gnome", "inhibit-v2", argv[2], NULL};
+        execv("/usr/libexec/vibeshine/vibepollo-display-power", arguments);
+        break;
+      }
       char *const arguments[]={"vibepollo-display-power","inhibit-v2",argv[2],NULL};
       execv("/usr/libexec/vibeshine/vibepollo-display-power",arguments);
       break;
@@ -1451,19 +1523,36 @@ static int execute_request(int argc, char **argv,
     case DISPLAY_RETAIN: {
       const bool desktop = !strcmp(identity->role, "desktop");
       if(fcntl(DISPLAY_BORROW_LOCK_FD,F_GETFD)>=0 && (fcntl(DISPLAY_BORROW_LOCK_FD,F_SETFD,0)<0 || setenv(DISPLAY_BORROW_LOCK_ENV,"198",1)))return 126;
-      char *const arguments[] = {"vibepollo-display-power",
+      const char *mode_arg =
         operation == DISPLAY_WAKE ? "wake" :
         operation == DISPLAY_RETAIN ? (desktop ? "retain" : "retain-greeter") :
-        (desktop ? "desktop" : "greeter"), NULL};
+        (desktop ? "desktop" : "greeter");
+      if (gnome_full_identity(identity)) {
+        char *const arguments[] = {"vibepollo-display-power", "--gnome", (char *) mode_arg, NULL};
+        execv("/usr/libexec/vibeshine/vibepollo-display-power", arguments);
+        break;
+      }
+      char *const arguments[] = {"vibepollo-display-power", (char *) mode_arg, NULL};
       execv("/usr/libexec/vibeshine/vibepollo-display-power", arguments);
       break;
     }
     case DISPLAY_QUERY: {
+      if (gnome_full_identity(identity)) {
+        char *const arguments[] = {"vibepollo-gnome-display", "query", NULL};
+        execv("/usr/libexec/vibeshine/vibepollo-gnome-display", arguments);
+        break;
+      }
       char *const arguments[] = {"kscreen-doctor", "-j", NULL};
       execv("/usr/bin/kscreen-doctor", arguments);
       break;
     }
     case DISPLAY_OBSERVE:
+      if (is_gnome_identity(identity)) {
+        char *const arguments[] = {"vibepollo-gnome-observer",
+          !strcmp(argv[1], "display-observe-events") ? "--watch" : NULL, NULL};
+        execv("/usr/libexec/vibeshine/vibepollo-gnome-observer", arguments);
+        break;
+      }
 #ifdef VIBEPOLLO_HAVE_WAYLAND_OBSERVER
       {
         char *const arguments[] = {"vibepollo-display-observer",
@@ -1475,6 +1564,18 @@ static int execute_request(int argc, char **argv,
       break;
 #endif
     case DISPLAY_APPLY:
+      if (gnome_full_identity(identity)) {
+        char *arguments[VIBEPOLLO_SESSION_PROTOCOL_MAX_DISPLAY_PROPERTIES + 3];
+        arguments[0] = "vibepollo-gnome-display";
+        arguments[1] = "apply";
+        size_t out_index = 2;
+        for (int arg_index = 2; arg_index < argc && out_index + 1 < sizeof(arguments) / sizeof(arguments[0]); ++arg_index) {
+          arguments[out_index++] = argv[arg_index];
+        }
+        arguments[out_index] = NULL;
+        execv("/usr/libexec/vibeshine/vibepollo-gnome-display", arguments);
+        break;
+      }
       argv[1] = "kscreen-doctor";
       execv("/usr/bin/kscreen-doctor", &argv[1]);
       break;

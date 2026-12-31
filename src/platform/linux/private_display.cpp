@@ -139,7 +139,7 @@ namespace platf::linux_private_display {
     bool broker_set_connected(const std::string &output_name, const bool connected) {
       auto target_mutation = display_target::leases().begin_mutation();
       if (!target_mutation) return false;
-      if (linux_display::hyprland_kms_session()) return false;
+      if (linux_display::physical_sdr_kms_session()) return false;
       // The control client waits longer than the broker's mutation/stop bound.
       // Reserve that entire interval rather than shortening its safe drain.
       if (!helper_budget_available(connector_reply_timeout)) return false;
@@ -160,6 +160,16 @@ namespace platf::linux_private_display {
     }
 
     std::optional<std::string> doctor_path() {
+      if (linux_display::gnome_session()) {
+        // On GNOME machine-host sessions, the broker dispatches display-query
+        // and display-apply to vibepollo-gnome-display (Mutter DisplayConfig)
+        // rather than requiring KDE's kscreen-doctor binary.
+        constexpr const char *session_exec = "/usr/libexec/vibeshine/vibepollo-session-exec";
+        if (access(session_exec, X_OK) == 0) {
+          return std::string {session_exec};
+        }
+        return std::nullopt;
+      }
       auto *path = g_find_program_in_path("kscreen-doctor");
       if (!path) {
         return std::nullopt;
@@ -173,8 +183,8 @@ namespace platf::linux_private_display {
       command_result_t result;
       auto target_mutation = mutating ? display_target::leases().begin_mutation() : display_target::registry_t::mutation_t {};
       if (mutating && !target_mutation) { result.stderr_text = "Exact target borrowers still hold display leases."; return result; }
-      if (linux_display::hyprland_kms_session()) {
-        result.stderr_text = "KScreen operations are unsupported by the Hyprland KMS backend";
+      if (linux_display::physical_sdr_kms_session()) {
+        result.stderr_text = "KScreen operations are unsupported by this physical-SDR KMS backend";
         return result;
       }
       if (!helper_budget_available(helper_reply_timeout)) {
@@ -358,7 +368,7 @@ namespace platf::linux_private_display {
     }
 
     std::vector<std::string> configured_outputs() {
-      if (linux_display::hyprland_kms_session()) return {};
+      if (linux_display::physical_sdr_kms_session()) return {};
       if (!config::video.dd.virtual_display_outputs.empty()) {
         return config::video.dd.virtual_display_outputs;
       }
@@ -3173,7 +3183,7 @@ namespace platf::linux_private_display {
   termination_result_t terminate_all() {
     auto target_mutation = display_target::leases().begin_mutation();
     if (!target_mutation) return {};
-    if (linux_display::hyprland_kms_session()) return {};
+    if (linux_display::physical_sdr_kms_session()) return {};
     auto &manager = state();
     stream::session::cleanup_reservation_t cleanup_reservation;
     const auto generation = manager.cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -3272,7 +3282,7 @@ namespace platf::linux_private_display {
   }
 
   bool kernel_pool_available() {
-    if (linux_display::hyprland_kms_session()) return false;
+    if (linux_display::physical_sdr_kms_session()) return false;
     return !discover_managed_outputs().empty();
   }
 
