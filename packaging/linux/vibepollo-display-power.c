@@ -64,16 +64,32 @@ static int run_command_bounded(const char *path, char *const arguments[], unsign
 #include "vibepollo-display-power.h"
 
 int main(int argc, char **argv) {
-  if ((argc != 2 && argc != 3) || getuid() == 0 || geteuid() != getuid() || getegid() != getgid() ||
+  if ((argc < 2 || argc > 4) || getuid() == 0 || geteuid() != getuid() || getegid() != getgid() ||
       prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return 126;
-  if(argc==3) return !strcmp(argv[1],"inhibit-v2") ? run_display_power_mode(true,true,argv[2],false) : 126;
-  if (!strcmp(argv[1], "wake")) {
+  bool gnome_mode = false;
+  int arg_offset = 1;
+  if (!strcmp(argv[1], "--gnome")) {
+    gnome_mode = true;
+    arg_offset = 2;
+  }
+  const int remaining = argc - arg_offset;
+  if (remaining != 1 && remaining != 2) return 126;
+  const char *mode = argv[arg_offset];
+  if (remaining == 2) {
+    return !strcmp(mode, "inhibit-v2")
+      ? run_display_power_mode_ex(true, true, argv[arg_offset + 1], false, gnome_mode)
+      : 126;
+  }
+  if (!strcmp(mode, "wake")) {
+    if (gnome_mode) {
+      return display_power_wake_gnome(NULL) && write(STDOUT_FILENO, "R", 1) == 1 ? 0 : 126;
+    }
     if (setenv("QT_QPA_PLATFORM", "wayland", 1)) return 126;
     return display_power_wake() && write(STDOUT_FILENO, "R", 1) == 1 ? 0 : 126;
   }
-  if (!strcmp(argv[1], "desktop")) return run_display_power(true, false);
-  if (!strcmp(argv[1], "greeter")) return run_display_power(false, false);
-  if (!strcmp(argv[1], "retain")) return run_display_power(true, true);
-  if (!strcmp(argv[1], "retain-greeter")) return run_display_power(false, true);
+  if (!strcmp(mode, "desktop")) return gnome_mode ? run_display_power_gnome(true, false) : run_display_power(true, false);
+  if (!strcmp(mode, "greeter")) return gnome_mode ? run_display_power_gnome(false, false) : run_display_power(false, false);
+  if (!strcmp(mode, "retain")) return gnome_mode ? run_display_power_gnome(true, true) : run_display_power(true, true);
+  if (!strcmp(mode, "retain-greeter")) return gnome_mode ? run_display_power_gnome(false, true) : run_display_power(false, true);
   return 126;
 }

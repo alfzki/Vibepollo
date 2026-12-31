@@ -24,18 +24,64 @@ struct display_power_state {
   bool release_unknown;
   bool published;
   bool release_authorized;
+  bool gnome_mode;
   char reason[80];
 };
 
 static const char power_service[] = "org.kde.Solid.PowerManagement.PolicyAgent";
 static const char power_path[] = "/org/kde/Solid/PowerManagement/PolicyAgent";
 static const char power_interface[] = "org.kde.Solid.PowerManagement.PolicyAgent";
+static const char gnome_power_service[] = "org.gnome.SessionManager";
+static const char gnome_power_path[] = "/org/gnome/SessionManager";
+static const char gnome_power_interface[] = "org.gnome.SessionManager";
+static const char gnome_display_service[] = "org.gnome.Mutter.DisplayConfig";
+static const char gnome_display_path[] = "/org/gnome/Mutter/DisplayConfig";
+static const char gnome_display_interface[] = "org.gnome.Mutter.DisplayConfig";
 // PowerDevil's freedesktop Inhibit API only blocks session interruption.
 // Capture also needs ChangeScreenSettings (4) to prevent idle DPMS shutdown.
 static const guint power_inhibition_policies = 1u | 4u;
 // A retained private topology blocks only idle dimming/screen-off. It never
 // changes power state itself and must not keep an idle host from suspending.
 static const guint retained_inhibition_policies = 4u;
+// GNOME SessionManager inhibit flags: 4 = suspend, 8 = idle (dim/DPMS).
+static const guint gnome_power_inhibition_flags = 4u | 8u;
+static const guint gnome_retained_inhibition_flags = 8u;
+
+static const char *active_power_service(const struct display_power_state *state) {
+  return state->gnome_mode ? gnome_power_service : power_service;
+}
+
+static guint gnome_requested_flags(const struct display_power_state *state) {
+  return state->retain_only ? gnome_retained_inhibition_flags : gnome_power_inhibition_flags;
+}
+
+static bool display_power_wake_gnome(GDBusConnection *bus) {
+  const int lock = display_borrow_inherited_lock();
+  if (lock == -2 || (lock >= 0 && !display_borrow_acquire_lock(lock, false, true))) return false;
+  GDBusConnection *connection = bus;
+  bool owned_connection = false;
+  if (!connection) {
+    connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    owned_connection = connection != NULL;
+  }
+  bool result = false;
+  if (connection) {
+    GVariant *reply = g_dbus_connection_call_sync(
+      connection, gnome_display_service, gnome_display_path,
+      "org.freedesktop.DBus.Properties", "Set",
+      g_variant_new("(ssv)", gnome_display_interface, "PowerSaveMode", g_variant_new_int32(0)),
+      NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, NULL);
+    result = reply != NULL;
+    if (reply) g_variant_unref(reply);
+    if (owned_connection) g_object_unref(connection);
+  }
+  if (lock >= 0) {
+    if (result && !display_borrow_clear_uncertainty(lock)) result = false;
+    if (!result) display_borrow_note_mutation_unknown(lock);
+    (void) flock(lock, LOCK_UN);
+  }
+  return result;
+}
 
 static bool display_power_wake(void) {
   const int lock=display_borrow_inherited_lock();
@@ -57,10 +103,15 @@ static bool display_power_wake(void) {
 static bool display_power_release(struct display_power_state *state) {
   bool confirmed=true;
   if (state->inhibited) {
-    GVariant *reply = g_dbus_connection_call_sync(
-      state->bus, state->owner, power_path, power_interface, "ReleaseInhibition",
-      g_variant_new("(u)", state->cookie), NULL,
-      G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, NULL);
+    GVariant *reply = state->gnome_mode
+      ? g_dbus_connection_call_sync(
+          state->bus, state->owner, gnome_power_path, gnome_power_interface, "Uninhibit",
+          g_variant_new("(u)", state->cookie), NULL,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, NULL)
+      : g_dbus_connection_call_sync(
+          state->bus, state->owner, power_path, power_interface, "ReleaseInhibition",
+          g_variant_new("(u)", state->cookie), NULL,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, NULL);
     confirmed=reply!=NULL;
     if (reply) g_variant_unref(reply);
   }
@@ -72,9 +123,10 @@ static bool display_power_release(struct display_power_state *state) {
 
 static bool display_power_inhibit(struct display_power_state *state) {
   GError *error = NULL;
+  const char *service = active_power_service(state);
   GVariant *reply = g_dbus_connection_call_sync(
     state->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-    "org.freedesktop.DBus", "GetNameOwner", g_variant_new("(s)", power_service),
+    "org.freedesktop.DBus", "GetNameOwner", g_variant_new("(s)", service),
     G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &error);
   if (!reply) {
     g_clear_error(&error);
@@ -93,19 +145,26 @@ static bool display_power_inhibit(struct display_power_state *state) {
   }
   char *new_owner = g_strdup(owner);
   g_variant_unref(reply);
+  const char *reason = state->retain_only ? "Retained remote display"
+                     : (state->inhibit_only ? state->reason : "Active remote display");
   // Address the unique owner, so a replacement service cannot receive an old
   // cookie or impersonate a successful acquisition in the same transaction.
-  reply = g_dbus_connection_call_sync(
-    state->bus, new_owner, power_path, power_interface, "AddInhibition",
-    g_variant_new("(uss)", state->retain_only ? retained_inhibition_policies : power_inhibition_policies, "Vibepollo", state->retain_only ? "Retained remote display" : (state->inhibit_only ? state->reason : "Active remote display")),
-    G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &error);
+  reply = state->gnome_mode
+    ? g_dbus_connection_call_sync(
+        state->bus, new_owner, gnome_power_path, gnome_power_interface, "Inhibit",
+        g_variant_new("(susu)", "Vibepollo", 0u, reason, gnome_requested_flags(state)),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &error)
+    : g_dbus_connection_call_sync(
+        state->bus, new_owner, power_path, power_interface, "AddInhibition",
+        g_variant_new("(uss)", state->retain_only ? retained_inhibition_policies : power_inhibition_policies, "Vibepollo", reason),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &error);
   if (!reply) {
     g_clear_error(&error);
     g_free(new_owner);
     return !state->require_inhibit;
   }
   // Acquire the replacement before releasing the previous owner. Never send
-  // the previous service's cookie to the new PowerDevil instance.
+  // the previous service's cookie to the new power manager instance.
   display_power_release(state);
   state->owner = new_owner;
   g_variant_get(reply, "(u)", &state->cookie);
@@ -117,7 +176,7 @@ static bool display_power_inhibit(struct display_power_state *state) {
 
 static bool display_power_same_owner(struct display_power_state *state) {
   GVariant *reply=g_dbus_connection_call_sync(state->bus,"org.freedesktop.DBus","/org/freedesktop/DBus",
-    "org.freedesktop.DBus","GetNameOwner",g_variant_new("(s)",power_service),G_VARIANT_TYPE("(s)"),
+    "org.freedesktop.DBus","GetNameOwner",g_variant_new("(s)",active_power_service(state)),G_VARIANT_TYPE("(s)"),
     G_DBUS_CALL_FLAGS_NO_AUTO_START,1000,NULL,NULL);
   if(!reply)return false;const char *owner=NULL;g_variant_get(reply,"(&s)",&owner);
   const bool same=state->owner && !g_strcmp0(owner,state->owner);g_variant_unref(reply);return same;
@@ -126,6 +185,17 @@ static bool display_power_same_owner(struct display_power_state *state) {
 static bool display_power_active(struct display_power_state *state) {
   if(!state->inhibit_only)return true;
   if(!display_power_same_owner(state))return false;
+  if (state->gnome_mode) {
+    GVariant *reply = g_dbus_connection_call_sync(
+      state->bus, state->owner, gnome_power_path, gnome_power_interface,
+      "IsInhibited", g_variant_new("(u)", gnome_requested_flags(state)),
+      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, NULL);
+    if (!reply) return false;
+    gboolean inhibited = FALSE;
+    g_variant_get(reply, "(b)", &inhibited);
+    g_variant_unref(reply);
+    return inhibited && display_power_same_owner(state);
+  }
   // AddInhibition's cookie can precede enforcement and user policy rejection.
   // Require the unique context's entry in the active list from the same owner.
   GVariant *reply=g_dbus_connection_call_sync(state->bus,state->owner,power_path,power_interface,
@@ -146,7 +216,8 @@ static bool display_power_active(struct display_power_state *state) {
 
 static bool display_power_prepare(struct display_power_state *state) {
   if (!display_power_inhibit(state) || !display_power_active(state) ||
-      (state->wake_pending && !state->inhibit_only && !display_power_wake())) {
+      (state->wake_pending && !state->inhibit_only &&
+       !(state->gnome_mode ? display_power_wake_gnome(state->bus) : display_power_wake()))) {
     return false;
   }
   state->wake_pending = false;
@@ -224,12 +295,12 @@ static void display_power_native_changed(GDBusConnection *connection,const gchar
   if(!strcmp(signal,"NameOwnerChanged")) {
     const char *name=NULL,*old_owner=NULL,*new_owner=NULL;
     g_variant_get(parameters,"(&s&s&s)",&name,&old_owner,&new_owner);(void)old_owner;
-    owner_lost=!g_strcmp0(name,power_service) && g_strcmp0(new_owner,state->owner);
+    owner_lost=!g_strcmp0(name,active_power_service(state)) && g_strcmp0(new_owner,state->owner);
   }
   if(state->published && (owner_lost || !display_power_active(state))) {state->failed=true;(void)write(STDOUT_FILENO,"X",1);}
 }
 
-static int run_display_power_mode(bool require_inhibit,bool inhibit_only,const char *context,bool retain_only) {
+static int run_display_power_mode_ex(bool require_inhibit,bool inhibit_only,const char *context,bool retain_only,bool gnome_mode) {
   if(inhibit_only && (!display_borrow_context_valid(context) || display_borrow_inherited_lock()<0))return 126;
   // GIO connection establishment has no timeout parameter. Bound the entire
   // readiness transaction, including bus authentication, with a process-level
@@ -244,9 +315,9 @@ static int run_display_power_mode(bool require_inhibit,bool inhibit_only,const c
   alarm(inhibit_only?14:7);
   const gint64 ready_deadline = g_get_monotonic_time() + (inhibit_only?13:6) * G_TIME_SPAN_SECOND;
   // The controller binds Wayland sessions only. Do not let Qt choose Xwayland
-  // (or an offscreen backend) for the DPMS protocol after a desktop resume.
-  if (!inhibit_only && setenv("QT_QPA_PLATFORM", "wayland", 1)) return 126;
-  struct display_power_state state = {.wake_pending = !inhibit_only && !retain_only, .require_inhibit = require_inhibit, .inhibit_only=inhibit_only, .retain_only=retain_only};
+  // (or an offscreen backend) for the KDE DPMS protocol after a desktop resume.
+  if (!inhibit_only && !gnome_mode && setenv("QT_QPA_PLATFORM", "wayland", 1)) return 126;
+  struct display_power_state state = {.wake_pending = !inhibit_only && !retain_only, .require_inhibit = require_inhibit, .inhibit_only=inhibit_only, .retain_only=retain_only, .gnome_mode=gnome_mode};
   if(inhibit_only)snprintf(state.reason,sizeof(state.reason),"Borrow existing target %s",context);
   GError *error = NULL;
   state.bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
@@ -268,12 +339,17 @@ static int run_display_power_mode(bool require_inhibit,bool inhibit_only,const c
     system_bus, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
     "PrepareForSleep", "/org/freedesktop/login1", NULL,
     G_DBUS_SIGNAL_FLAGS_NONE, display_power_resume, &state, NULL) : 0;
+  const char *watched_service = active_power_service(&state);
   const guint owner_watch=inhibit_only?g_dbus_connection_signal_subscribe(state.bus,"org.freedesktop.DBus",
-    "org.freedesktop.DBus","NameOwnerChanged","/org/freedesktop/DBus",power_service,
+    "org.freedesktop.DBus","NameOwnerChanged","/org/freedesktop/DBus",watched_service,
     G_DBUS_SIGNAL_FLAGS_NONE,display_power_native_changed,&state,NULL):0;
-  const guint policy_watch=inhibit_only?g_dbus_connection_signal_subscribe(state.bus,power_service,
-    "org.freedesktop.DBus.Properties","PropertiesChanged",power_path,power_interface,
-    G_DBUS_SIGNAL_FLAGS_NONE,display_power_native_changed,&state,NULL):0;
+  const guint policy_watch=inhibit_only?(gnome_mode
+    ? g_dbus_connection_signal_subscribe(state.bus,gnome_power_service,
+        gnome_power_interface,"InhibitorRemoved",gnome_power_path,NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE,display_power_native_changed,&state,NULL)
+    : g_dbus_connection_signal_subscribe(state.bus,power_service,
+        "org.freedesktop.DBus.Properties","PropertiesChanged",power_path,power_interface,
+        G_DBUS_SIGNAL_FLAGS_NONE,display_power_native_changed,&state,NULL)):0;
   guint refresh = 0;
   const guint control=inhibit_only?g_unix_fd_add(STDOUT_FILENO,G_IO_IN|G_IO_HUP|G_IO_ERR,display_power_control,&state):0;
   bool prepared = false;
@@ -322,6 +398,11 @@ static int run_display_power_mode(bool require_inhibit,bool inhibit_only,const c
   return state.failed ? (inhibit_only?VIBEPOLLO_SESSION_COMPLETION_UNKNOWN:126) : 0;
 }
 
-static int run_display_power(bool require_inhibit, bool retain_only) { return run_display_power_mode(require_inhibit,false,NULL,retain_only); }
+static inline int run_display_power_mode(bool require_inhibit,bool inhibit_only,const char *context,bool retain_only) {
+  return run_display_power_mode_ex(require_inhibit, inhibit_only, context, retain_only, false);
+}
+
+static inline int run_display_power(bool require_inhibit, bool retain_only) { return run_display_power_mode_ex(require_inhibit,false,NULL,retain_only,false); }
+static inline int run_display_power_gnome(bool require_inhibit, bool retain_only) { return run_display_power_mode_ex(require_inhibit,false,NULL,retain_only,true); }
 
 #endif
