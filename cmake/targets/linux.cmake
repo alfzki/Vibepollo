@@ -13,6 +13,7 @@ set_target_properties(sunshine PROPERTIES OUTPUT_NAME vibepollo)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         -static-libgcc
 )
-if(NOT CUDA_FOUND)
+option(SUNSHINE_STATIC_LIBSTDCXX "Link libstdc++ statically when CUDA is disabled" ON)
+if(NOT CUDA_FOUND AND SUNSHINE_STATIC_LIBSTDCXX)
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES -static-libstdc++)
 endif()
