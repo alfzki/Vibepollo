@@ -436,7 +436,11 @@ vibepollo_unit_is_disabled() {
 }
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  vibepollo_show_unit=$1
+  case "$vibepollo_show_unit" in
+    *@.*) vibepollo_show_unit="${vibepollo_show_unit%@*}@mask-probe.${vibepollo_show_unit##*@.}" ;;
+  esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_show_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -447,7 +451,7 @@ vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@mask-probe.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -3277,7 +3281,7 @@ vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@mask-probe.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -4735,8 +4739,19 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   timeout --signal=KILL 15 systemctl disable vibepollo.service vibepollo-prelogin.service vibepollo-machine-prepare.service 2>/dev/null || true
 fi
 
+vibepollo_main=$(readlink -f -- "%{_bindir}/vibepollo") || {
+  echo "error: native executable is missing or unsafe: %{_bindir}/vibepollo" >&2
+  exit 1
+}
+case "$vibepollo_main" in
+  "%{_bindir}/vibepollo" | "%{_bindir}/vibepollo-"*) ;;
+  *)
+    echo "error: native executable is missing or unsafe: $vibepollo_main" >&2
+    exit 1
+    ;;
+esac
 for vibepollo_executable in \
-  %{_bindir}/vibepollo \
+  "$vibepollo_main" \
   %{_prefix}/libexec/vibeshine/vibepollo-session-exec; do
   if [ ! -f "$vibepollo_executable" ] || [ -L "$vibepollo_executable" ]; then
     echo "error: native executable is missing or unsafe: $vibepollo_executable" >&2
@@ -5015,7 +5030,11 @@ vibepollo_preun_unit_is_disabled() {
 
 vibepollo_preun_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  vibepollo_show_unit=$1
+  case "$vibepollo_show_unit" in
+    *@.*) vibepollo_show_unit="${vibepollo_show_unit%@*}@mask-probe.${vibepollo_show_unit##*@.}" ;;
+  esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_show_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -7449,7 +7468,11 @@ vibepollo_host_is_stable_or_quiescent() {
 
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  vibepollo_show_unit=$1
+  case "$vibepollo_show_unit" in
+    *@.*) vibepollo_show_unit="${vibepollo_show_unit%@*}@mask-probe.${vibepollo_show_unit##*@.}" ;;
+  esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_show_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;

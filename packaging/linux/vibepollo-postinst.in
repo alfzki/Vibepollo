@@ -873,8 +873,10 @@ vibepollo_privileged_helper_is_safe() {
 vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
+  # systemd 261+ rejects a bare template name in `systemctl show`, so probe an
+  # instance of the template: an instance of a masked template reports LoadState=masked.
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@mask-probe.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -2347,7 +2349,17 @@ fi
 # Upgrade away from the former capability-bearing main/client executables.
 # Native packages receive capture capabilities only from the machine unit;
 # only the socket-activated broker ever changes identity.
-vibepollo_main="@CMAKE_INSTALL_FULL_BINDIR@/vibepollo"
+vibepollo_main=$(readlink -f -- "@CMAKE_INSTALL_FULL_BINDIR@/vibepollo") || {
+  echo "error: native executable is missing or unsafe: @CMAKE_INSTALL_FULL_BINDIR@/vibepollo" >&2
+  exit 1
+}
+case "$vibepollo_main" in
+  "@CMAKE_INSTALL_FULL_BINDIR@/vibepollo" | "@CMAKE_INSTALL_FULL_BINDIR@/vibepollo-"*) ;;
+  *)
+    echo "error: native executable is missing or unsafe: $vibepollo_main" >&2
+    exit 1
+    ;;
+esac
 vibepollo_session_client="@VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR@/vibepollo-session-exec"
 for vibepollo_executable in "$vibepollo_main" "$vibepollo_session_client"; do
   if [ ! -f "$vibepollo_executable" ] || [ -L "$vibepollo_executable" ]; then
