@@ -552,7 +552,7 @@ if(${SUNSHINE_TRAY} STREQUAL 1)
                     libnotify4")
     set(CPACK_RPM_PACKAGE_REQUIRES "\
                     ${CPACK_RPM_PACKAGE_REQUIRES}, \
-                    libappindicator-gtk3 >= 12.10.0")
+                    (libayatana-appindicator-gtk3 or libappindicator-gtk3 >= 12.10.0)")
     list(APPEND CPACK_FREEBSD_PACKAGE_DEPS
             devel/libayatana-appindicator
             devel/libnotify

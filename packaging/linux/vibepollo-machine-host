@@ -104,10 +104,20 @@ load_settings() {
   resolve_desktop_identity "$selected"
 }
 
+detect_default_backend() {
+  if [[ ! -x /usr/bin/kwin_wayland && -x /usr/bin/gnome-shell ]]; then
+    /usr/bin/printf 'gnome\n'
+  else
+    /usr/bin/printf 'kwin\n'
+  fi
+}
+
 write_settings() {
-  local requested_user=$1 temporary selected_backend=kwin
+  local requested_user=$1 temporary selected_backend
   if [[ -e "$settings_file" || -L "$settings_file" ]]; then
     selected_backend=$(read_desktop_backend "$settings_file") || return 1
+  else
+    selected_backend=$(detect_default_backend)
   fi
   require_root configure || return 1
   resolve_desktop_identity "$requested_user" || return 1
