@@ -395,8 +395,88 @@ static bool gnome_apply_argument(struct gnome_display_state *state, const char *
   return false;
 }
 
+static void gnome_monitor_logical_size(const struct gnome_display_state *state,
+                                       const struct gnome_monitor *m,
+                                       int *out_w, int *out_h) {
+  int w = 0;
+  int h = 0;
+  if (m && m->current_mode_index >= 0 && (size_t) m->current_mode_index < m->mode_count) {
+    const struct gnome_mode *mode = &m->modes[m->current_mode_index];
+    w = mode->width;
+    h = mode->height;
+    // Mutter transforms 1, 3, 5, 7 swap width and height (90° / 270°).
+    if (m->transform == 1u || m->transform == 3u || m->transform == 5u || m->transform == 7u) {
+      const int tmp = w;
+      w = h;
+      h = tmp;
+    }
+    const bool physical_layout = state && state->has_layout_mode && state->layout_mode == 2u;
+    const double eff_scale = (!physical_layout && m->scale > 0.0) ? m->scale : 1.0;
+    w = (int) lround((double) w / eff_scale);
+    h = (int) lround((double) h / eff_scale);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+  }
+  if (out_w) *out_w = w;
+  if (out_h) *out_h = h;
+}
+
+static bool gnome_rects_overlap(int x1, int y1, int w1, int h1,
+                                int x2, int y2, int w2, int h2) {
+  return x1 < x2 + w2 && x2 < x1 + w1 && y1 < y2 + h2 && y2 < y1 + h1;
+}
+
+static bool gnome_rects_adjacent(int x1, int y1, int w1, int h1,
+                                 int x2, int y2, int w2, int h2) {
+  if (gnome_rects_overlap(x1, y1, w1, h1, x2, y2, w2, h2)) return false;
+  const bool touch_x = (x1 + w1 == x2 || x2 + w2 == x1) && (y1 < y2 + h2 && y2 < y1 + h1);
+  const bool touch_y = (y1 + h1 == y2 || y2 + h2 == y1) && (x1 < x2 + w2 && x2 < x1 + w1);
+  return touch_x || touch_y;
+}
+
+static bool gnome_layout_is_mutter_valid(const struct gnome_display_state *state,
+                                         const size_t *indices,
+                                         const int *widths,
+                                         const int *heights,
+                                         size_t count) {
+  if (count <= 1) return true;
+  for (size_t a = 0; a < count; ++a) {
+    const struct gnome_monitor *ma = &state->monitors[indices[a]];
+    for (size_t b = a + 1; b < count; ++b) {
+      const struct gnome_monitor *mb = &state->monitors[indices[b]];
+      if (gnome_rects_overlap(ma->x, ma->y, widths[a], heights[a],
+                              mb->x, mb->y, widths[b], heights[b])) {
+        return false;
+      }
+    }
+  }
+  // Verify all enabled logical monitors form one edge-adjacent connected graph.
+  bool visited[VIBEPOLLO_GNOME_MAX_MONITORS] = {false};
+  size_t queue[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
+  size_t head = 0, tail = 0;
+  visited[0] = true;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const size_t cur = queue[head++];
+    const struct gnome_monitor *mc = &state->monitors[indices[cur]];
+    for (size_t next = 0; next < count; ++next) {
+      if (visited[next]) continue;
+      const struct gnome_monitor *mn = &state->monitors[indices[next]];
+      if (gnome_rects_adjacent(mc->x, mc->y, widths[cur], heights[cur],
+                               mn->x, mn->y, widths[next], heights[next])) {
+        visited[next] = true;
+        queue[tail++] = next;
+      }
+    }
+  }
+  return tail == count;
+}
+
 static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
   if (!state) return false;
+  size_t enabled_indices[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
+  int logical_w[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
+  int logical_h[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
   size_t enabled_count = 0;
   int best_primary_index = -1;
   int best_priority = INT_MAX;
@@ -410,7 +490,6 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
       m->priority = 0;
       continue;
     }
-    ++enabled_count;
     if (m->current_mode_index < 0) {
       m->current_mode_index = gnome_pick_default_mode_index(m);
     }
@@ -437,6 +516,10 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
     }
     if (m->x < min_x) min_x = m->x;
     if (m->y < min_y) min_y = m->y;
+
+    enabled_indices[enabled_count] = i;
+    gnome_monitor_logical_size(state, m, &logical_w[enabled_count], &logical_h[enabled_count]);
+    ++enabled_count;
   }
 
   if (enabled_count == 0) return false;
@@ -450,23 +533,50 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
     }
   }
   if (best_primary_index < 0) {
-    for (size_t i = 0; i < state->monitor_count; ++i) {
-      if (state->monitors[i].enabled) {
-        best_primary_index = (int) i;
-        break;
+    best_primary_index = (int) enabled_indices[0];
+  }
+
+  for (size_t k = 0; k < enabled_count; ++k) {
+    struct gnome_monitor *m = &state->monitors[enabled_indices[k]];
+    m->primary = ((int) enabled_indices[k] == best_primary_index);
+    // Mutter requires the enabled bounding box to start at (0, 0).
+    m->x -= min_x;
+    m->y -= min_y;
+  }
+
+  // Mutter strictly rejects overlapping or non-adjacent logical monitors
+  // (e.g. when KScreen callers compute positions in physical pixels under
+  // fractional scaling or temporarily enable a restored output at (0, 0)
+  // before disabling the virtual display). Pack edge-to-edge when invalid.
+  if (!gnome_layout_is_mutter_valid(state, enabled_indices, logical_w, logical_h, enabled_count)) {
+    size_t order[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
+    for (size_t k = 0; k < enabled_count; ++k) order[k] = k;
+    for (size_t a = 0; a < enabled_count; ++a) {
+      for (size_t b = a + 1; b < enabled_count; ++b) {
+        const struct gnome_monitor *ma = &state->monitors[enabled_indices[order[a]]];
+        const struct gnome_monitor *mb = &state->monitors[enabled_indices[order[b]]];
+        bool swap = false;
+        if (mb->x != ma->x) swap = mb->x < ma->x;
+        else if (mb->y != ma->y) swap = mb->y < ma->y;
+        else if (mb->primary != ma->primary) swap = mb->primary;
+        else swap = enabled_indices[order[b]] < enabled_indices[order[a]];
+        if (swap) {
+          const size_t tmp = order[a];
+          order[a] = order[b];
+          order[b] = tmp;
+        }
       }
+    }
+    int cursor_x = 0;
+    for (size_t k = 0; k < enabled_count; ++k) {
+      const size_t slot = order[k];
+      struct gnome_monitor *m = &state->monitors[enabled_indices[slot]];
+      m->x = cursor_x;
+      m->y = 0;
+      cursor_x += logical_w[slot];
     }
   }
 
-  for (size_t i = 0; i < state->monitor_count; ++i) {
-    struct gnome_monitor *m = &state->monitors[i];
-    if (!m->enabled) continue;
-    m->primary = ((int) i == best_primary_index);
-    // Mutter requires logical monitor coordinates >= 0. Shift all enabled
-    // outputs uniformly if any coordinate is negative.
-    if (min_x < 0) m->x -= min_x;
-    if (min_y < 0) m->y -= min_y;
-  }
   return true;
 }
 

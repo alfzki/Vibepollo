@@ -183,6 +183,38 @@ int main(void) {
   assert(!gnome_apply_argument(state, "output.eDP-1.scale.99.0"));
   free(state);
 
+  // 8. Overlapping outputs (e.g. restore enabling eDP-1 at 0,0 while Virtual-1 is at 0,0)
+  // are packed edge-to-edge in logical coordinates so Mutter accepts the config.
+  state = make_fixture_state();
+  assert(gnome_apply_argument(state, "output.Virtual-1.enable"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.position.0,0"));
+  assert(gnome_apply_argument(state, "output.eDP-1.position.0,0"));
+  assert(gnome_apply_argument(state, "output.eDP-1.priority.1"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.priority.2"));
+  assert(gnome_finalize_apply_state(state));
+  assert(state->monitors[0].x == 0 && state->monitors[0].y == 0);
+  assert(state->monitors[1].x == 2048 && state->monitors[1].y == 0);  // 2560 / 1.25 = 2048
+  free(state);
+
+  // 9. Fractional-scale gap (physical width 2560 instead of logical 2048) is closed.
+  state = make_fixture_state();
+  assert(gnome_apply_argument(state, "output.Virtual-1.enable"));
+  assert(gnome_apply_argument(state, "output.eDP-1.position.0,0"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.position.2560,0"));
+  assert(gnome_finalize_apply_state(state));
+  assert(state->monitors[0].x == 0 && state->monitors[0].y == 0);
+  assert(state->monitors[1].x == 2048 && state->monitors[1].y == 0);
+  free(state);
+
+  // 10. Single enabled output at non-zero origin is shifted to (0, 0).
+  state = make_fixture_state();
+  assert(gnome_apply_argument(state, "output.eDP-1.disable"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.enable"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.position.2048,500"));
+  assert(gnome_finalize_apply_state(state));
+  assert(state->monitors[1].x == 0 && state->monitors[1].y == 0);
+  free(state);
+
   puts("PASS: GNOME Mutter DisplayConfig JSON translation, VRR/HDR/scale/rotation delta apply, and validation");
   return 0;
 }
