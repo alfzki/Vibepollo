@@ -1591,11 +1591,30 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
     target_link_libraries(test_linux_hyprland_broker PRIVATE "${LIBCAP_LIBRARIES}")
     add_test(NAME test_component_linux_hyprland_broker COMMAND test_linux_hyprland_broker)
     set_tests_properties(test_component_linux_hyprland_broker PROPERTIES LABELS "component")
+
+    add_executable(test_linux_gnome_broker
+        "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_broker.c")
+    target_include_directories(test_linux_gnome_broker PRIVATE "${LIBCAP_INCLUDE_DIRS}")
+    target_compile_options(test_linux_gnome_broker PRIVATE -UNDEBUG)
+    target_link_libraries(test_linux_gnome_broker PRIVATE "${LIBCAP_LIBRARIES}")
+    add_test(NAME test_component_linux_gnome_broker COMMAND test_linux_gnome_broker)
+    set_tests_properties(test_component_linux_gnome_broker PROPERTIES LABELS "component")
+
+    add_executable(test_linux_gnome_display
+        "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_display.c")
+    target_compile_options(test_linux_gnome_display PRIVATE -UNDEBUG)
+    target_link_libraries(test_linux_gnome_display PRIVATE m)
+    add_test(NAME test_component_linux_gnome_display COMMAND test_linux_gnome_display)
+    set_tests_properties(test_component_linux_gnome_display PROPERTIES LABELS "component")
     if(SUNSHINE_TEST_PYTHON_EXECUTABLE)
         add_test(NAME test_component_linux_hyprland_backend
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_hyprland_backend.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
         set_tests_properties(test_component_linux_hyprland_backend PROPERTIES LABELS "component")
+        add_test(NAME test_component_linux_gnome_backend
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_backend.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(test_component_linux_gnome_backend PROPERTIES LABELS "component")
         add_test(NAME test_component_linux_hyprland_sdr
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_hyprland_sdr.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
@@ -1632,6 +1651,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_hyprland_lifecycle.sh"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}")
         set_tests_properties(test_component_linux_hyprland_lifecycle PROPERTIES LABELS "component")
+        add_test(NAME test_component_linux_gnome_session
+            COMMAND "${SUNSHINE_TEST_BASH_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_session.sh"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+        set_tests_properties(test_component_linux_gnome_session PROPERTIES LABELS "component")
         add_test(NAME test_component_linux_vibeshine_ds5_install
             COMMAND "${SUNSHINE_TEST_BASH_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_ds5_install.sh"
