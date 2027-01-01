@@ -45,12 +45,17 @@ assert "snapshot_device.copy(snapshot, snapshot_render_device, frame, import)" i
 
 program = r"""
 #include "src/platform/linux/dmabuf_surface.h"
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <ranges>
 #include <string>
+#include <vector>
 
 using Surface = egl::surface_descriptor_t;
 int tier;
@@ -78,18 +83,31 @@ namespace egl {
   struct display_t { using pointer = int*; };
   using rgb_t = int;
   struct rgb_import_t {
+    enum class cross_gpu_mode_e { none, prime, readback };
     struct { bool has_output() { return false; }
       bool copy(int*, int*, const Surface &s, const auto &accept) { return snapshot_copy(s, accept); }
     } snapshot;
+    struct { bool has_output() { return false; } } cross_gpu_snapshot;
+    struct {
+      bool copy(auto&, const std::string&, const Surface&, const auto&) { return false; }
+      bool read_pixels(auto&, const std::string&, const Surface&, std::vector<std::uint8_t>&) { return false; }
+    } cross_gpu_device;
+    std::string cross_gpu_node;
+    std::uint32_t cross_gpu_fourcc = 0;
+    std::uint64_t cross_gpu_modifier = 0;
+    cross_gpu_mode_e cross_gpu_mode = cross_gpu_mode_e::none;
+    std::vector<std::uint8_t> cross_gpu_pixels;
     bool snapshot_logged = false;
     bool direct_logged = false;
-    std::optional<int> prepare(int*, int*, const Surface&);
+    bool cross_gpu_logged = false;
+    std::optional<int> prepare(int*, int*, const Surface&, const std::string &capture_render_device = {});
   };
   std::optional<int> import_source(int*, const Surface &s) {
     if (int result = direct(s)) return result;
     return std::nullopt;
   }
   std::optional<int> upload_source(int*, const Surface &s) { return upload(s); }
+  std::optional<int> upload_rgba_pixels(int*, int, int, const std::vector<std::uint8_t>&) { return std::nullopt; }
   int create_blank(int) { return 0; }
   @GRAPHICS@
 }
@@ -98,7 +116,7 @@ struct Gl {
   Handle display, gbm;
   int img = 0, rgb = 0;
   unsigned sequence = 0;
-  struct { Surface sd; unsigned sequence = 0; } descriptor;
+  struct { Surface sd; unsigned sequence = 0; std::string capture_render_device; } descriptor;
   @METHODS@
   int ram() {
     struct { Surface &sd; } surface {descriptor.sd};
