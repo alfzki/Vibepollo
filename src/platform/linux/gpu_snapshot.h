@@ -5,8 +5,10 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "dmabuf_surface.h"
 
@@ -24,7 +26,11 @@ namespace egl {
     // The consumer imports each candidate with its original context current.
     // A successful buffer is borrowed until the next copy on this instance.
     bool copy(void *display, gbm::device *device, const surface_descriptor_t &source, const import_t &import);
+    // Detile source on display/device and read RGBA8 pixels into cached host RAM
+    // (avoids uncached WC/VRAM mmap reads on cross-GPU setups when PRIME fails).
+    bool read_pixels(void *display, gbm::device *device, const surface_descriptor_t &source, std::vector<std::uint8_t> &rgba_out);
     bool has_output() const;
+    void reset();
 
   private:
     std::chrono::steady_clock::time_point retry_after {};

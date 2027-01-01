@@ -362,6 +362,13 @@ namespace egl {
       sd.pitches[0] = api.stride(buffer);
       sd.offsets[0] = api.offset(buffer, 0);
       sd.modifier = api.modifier(buffer);
+      // Mesa's gbm_bo_create(..., GBM_BO_USE_LINEAR) can report
+      // DRM_FORMAT_MOD_INVALID even though the allocation is explicitly linear.
+      // Normalize to DRM_FORMAT_MOD_LINEAR (0) so cross-GPU PRIME import and
+      // linear CPU upload fallback know the exact memory layout.
+      if ((flags & GBM_BO_USE_LINEAR) && sd.modifier == IMPLICIT_DMA_BUF_MODIFIER) {
+        sd.modifier = 0;
+      }
       sd.direct_import_required = true;
       if (sd.fds[0] < 0 || fcntl(sd.fds[0], F_SETFD, FD_CLOEXEC) < 0 || sd.pitches[0] == 0) {
         return false;
@@ -466,6 +473,11 @@ namespace egl {
     return impl && impl->accepted;
   }
 
+  void gpu_snapshot_t::reset() {
+    impl.reset();
+    retry_after = {};
+  }
+
   bool gpu_snapshot_t::copy(void *display, gbm::device *device, const surface_descriptor_t &source, const import_t &import) {
     const int bits = precision(source.fourcc);
     if (!display || !device || !gbm_api() || !bits || source.width <= 0 || source.height <= 0 ||
@@ -528,5 +540,66 @@ namespace egl {
     impl->rejected_output = output_shape;
     impl->retry_layouts_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     return false;
+  }
+
+  bool gpu_snapshot_t::read_pixels(void *display, gbm::device *device, const surface_descriptor_t &source, std::vector<std::uint8_t> &rgba_out) {
+    const int bits = precision(source.fourcc);
+    if (!display || !device || !gbm_api() || !bits || source.width <= 0 || source.height <= 0 ||
+        source.fds[0] < 0 || !wait_for_source(source)) {
+      return false;
+    }
+    current_context_t previous {display};
+    if (!previous.bind_gles()) {
+      return false;
+    }
+    if (!impl || impl->display != display || impl->device != reinterpret_cast<gbm_device *>(device)) {
+      auto initializing = std::make_unique<impl_t>(display, device);
+      if (!initializing->create_context() ||
+          !eglMakeCurrent(display, initializing->surface, initializing->surface, initializing->context) ||
+          !initializing->initialize()) {
+        previous.restore();
+        return false;
+      }
+      impl = std::move(initializing);
+    }
+    if (!eglMakeCurrent(display, impl->surface, impl->surface, impl->context)) {
+      previous.restore();
+      impl.reset();
+      return false;
+    }
+    // Render to an 8-bit renderable target on the capture GPU (usually tiled
+    // VRAM) and let the GPU driver's SDMA engine copy to cached system RAM via
+    // glReadPixels, avoiding uncached CPU mmap reads over PCIe/WC memory.
+    bool target_ready = impl->output_precision == 8 &&
+                        impl->output.sd.width == source.width &&
+                        impl->output.sd.height == source.height &&
+                        impl->framebuffer != 0;
+    if (!target_ready) {
+      constexpr std::size_t layouts = usage.size() * rgb8.size();
+      for (std::size_t i = 0; i < layouts; ++i) {
+        if (impl->prepare_output(source, 8, i)) {
+          target_ready = true;
+          break;
+        }
+      }
+    }
+    if (!target_ready) {
+      previous.restore();
+      return false;
+    }
+    input_t temporary(display);
+    auto &input = impl->source_input(source, temporary);
+    if (!impl->draw(source, input)) {
+      previous.restore();
+      return false;
+    }
+    const std::size_t byte_count = static_cast<std::size_t>(source.width) * static_cast<std::size_t>(source.height) * 4;
+    if (rgba_out.size() != byte_count) {
+      rgba_out.resize(byte_count);
+    }
+    impl->gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+    impl->gl.ReadPixels(0, 0, source.width, source.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba_out.data());
+    const bool ok = impl->gl.GetError() == GL_NO_ERROR;
+    return previous.restore() && ok;
   }
 }

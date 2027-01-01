@@ -259,13 +259,18 @@ namespace egl {
     );
 
 #if defined(__linux__)
-  // A Vulkan encoder opens EGL on its selected DRM node only after direct import fails.
+  // A Vulkan or cross-GPU encoder opens EGL on a capture DRM render node only
+  // after direct import on its own display fails.
   class snapshot_device_t {
   public:
     bool copy(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, const gpu_snapshot_t::import_t &import);
+    bool read_pixels(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, std::vector<std::uint8_t> &rgba_out);
+    void reset();
 
   private:
+    bool ensure_device(gpu_snapshot_t &snapshot, const std::string &node);
     std::chrono::steady_clock::time_point retry_after {};
+    std::string opened_node;
     file_t fd;
     gbm::gbm_t gbm;
     display_t display;
@@ -275,12 +280,32 @@ namespace egl {
   // Keep the fallback state on the encoder/capture GL owner thread.
   class rgb_import_t {
   public:
-    std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
+    std::optional<rgb_t> prepare(
+      display_t::pointer display,
+      gbm::device *device,
+      const surface_descriptor_t &surface,
+      const std::string &capture_render_device = {}
+    );
 
   private:
 #if defined(__linux__)
+    enum class cross_gpu_mode_e {
+      none,
+      prime,
+      readback,
+    };
     gpu_snapshot_t snapshot;
+    // Declaration order matters: cross_gpu_snapshot holds GL/EGL objects bound
+    // to cross_gpu_device's EGLDisplay and must be destroyed before it.
+    snapshot_device_t cross_gpu_device;
+    gpu_snapshot_t cross_gpu_snapshot;
+    std::string cross_gpu_node;
+    std::uint32_t cross_gpu_fourcc = 0;
+    std::uint64_t cross_gpu_modifier = IMPLICIT_DMA_BUF_MODIFIER;
+    cross_gpu_mode_e cross_gpu_mode = cross_gpu_mode_e::none;
+    std::vector<std::uint8_t> cross_gpu_pixels;
     bool snapshot_logged = false;
+    bool cross_gpu_logged = false;
     bool direct_logged = false;
 #endif
   };

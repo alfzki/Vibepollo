@@ -3,8 +3,10 @@
  * @brief Definitions for graphics related functions.
  */
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 
@@ -665,7 +667,20 @@ namespace egl {
   }
 
 #if defined(__linux__)
-  bool snapshot_device_t::copy(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, const gpu_snapshot_t::import_t &import) {
+  void snapshot_device_t::reset() {
+    display.reset();
+    gbm.reset();
+    fd = file_t {};
+    opened_node.clear();
+    retry_after = {};
+  }
+
+  bool snapshot_device_t::ensure_device(gpu_snapshot_t &snapshot, const std::string &node) {
+    if (display && opened_node != node) {
+      // Destroy snapshot objects before terminating the previous EGLDisplay.
+      snapshot.reset();
+      reset();
+    }
     if (!display) {
       if (node.empty() || std::chrono::steady_clock::now() < retry_after) {
         return false;
@@ -681,13 +696,153 @@ namespace egl {
       }
       gbm = std::move(device);
       fd = std::move(opened);
+      opened_node = node;
+    }
+    return true;
+  }
+
+  bool snapshot_device_t::copy(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, const gpu_snapshot_t::import_t &import) {
+    if (!ensure_device(snapshot, node)) {
+      return false;
     }
     return snapshot.copy(display.get(), gbm.get(), source, import);
   }
+
+  bool snapshot_device_t::read_pixels(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, std::vector<std::uint8_t> &rgba_out) {
+    if (!ensure_device(snapshot, node)) {
+      return false;
+    }
+    return snapshot.read_pixels(display.get(), gbm.get(), source, rgba_out);
+  }
+
+  static std::optional<rgb_t> upload_rgba_pixels(display_t::pointer egl_display, int width, int height, const std::vector<std::uint8_t> &pixels) {
+    if (width <= 0 || height <= 0 || pixels.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4) {
+      return std::nullopt;
+    }
+    rgb_t rgb {
+      egl_display,
+      EGL_NO_IMAGE,
+      gl::tex_t::make(1)
+    };
+    auto cleanup = util::fail_guard([&]() {
+      gl::ctx.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
+    });
+    gl::ctx.BindTexture(GL_TEXTURE_2D, rgb->tex[0]);
+    gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+    gl::ctx.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    gl::ctx.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    if (gl::ctx.GetError() != GL_NO_ERROR) {
+      return std::nullopt;
+    }
+    return rgb;
+  }
 #endif
 
-  std::optional<rgb_t> rgb_import_t::prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface) {
+  std::optional<rgb_t> rgb_import_t::prepare(
+    display_t::pointer display,
+    gbm::device *device,
+    const surface_descriptor_t &surface,
+    const std::string &capture_render_device
+  ) {
     bool context_restored = true;
+#if defined(__linux__)
+    auto try_cross_gpu_prime = [&](const std::string &node, const surface_descriptor_t &input) -> std::optional<rgb_t> {
+      if (node.empty() || !node.starts_with("/dev/dri/renderD")) {
+        return std::nullopt;
+      }
+      if (cross_gpu_snapshot.has_output()) {
+        gl::ctx.Finish();
+      }
+      const auto current = eglGetCurrentContext();
+      const auto api = eglQueryAPI();
+      std::optional<rgb_t> imported;
+      cross_gpu_device.copy(cross_gpu_snapshot, node, input, [&](const auto &candidate) {
+        imported = import_source(display, candidate);
+        if (!imported && device) {
+          // Try zero-copy PRIME import via GL_TEXTURE_EXTERNAL_OES on the
+          // encoder GPU (e.g. NVIDIA) into an encoder-native GBM buffer.
+          // Clear direct_import_required so the encoder GPU does not attempt
+          // CPU cache-line flushes on the capture GPU's DMA-BUF.
+          surface_descriptor_t prime_candidate = candidate;
+          prime_candidate.direct_import_required = false;
+          if (snapshot.has_output()) {
+            gl::ctx.Finish();
+          }
+          snapshot.copy(display, device, prime_candidate, [&](const auto &encoder_candidate) {
+            imported = import_source(display, encoder_candidate);
+            return imported.has_value();
+          });
+        }
+        return imported.has_value();
+      });
+      context_restored = eglGetCurrentContext() == current && eglQueryAPI() == api;
+      if (!context_restored) {
+        BOOST_LOG(error) << "Couldn't restore GL context after cross-GPU PRIME DMA-BUF copy";
+        return std::nullopt;
+      }
+      if (imported) {
+        cross_gpu_node = node;
+        cross_gpu_fourcc = input.fourcc;
+        cross_gpu_modifier = input.modifier;
+        cross_gpu_mode = cross_gpu_mode_e::prime;
+        if (!cross_gpu_logged) {
+          BOOST_LOG(info) << "Using zero-copy cross-GPU PRIME DMA-BUF bridge via " << node;
+          cross_gpu_logged = true;
+        }
+      }
+      return imported;
+    };
+
+    auto try_cross_gpu_readback = [&](const std::string &node, const surface_descriptor_t &input) -> std::optional<rgb_t> {
+      if (node.empty() || !node.starts_with("/dev/dri/renderD")) {
+        return std::nullopt;
+      }
+      const auto current = eglGetCurrentContext();
+      const auto api = eglQueryAPI();
+      const bool read_ok = cross_gpu_device.read_pixels(cross_gpu_snapshot, node, input, cross_gpu_pixels);
+      context_restored = eglGetCurrentContext() == current && eglQueryAPI() == api;
+      if (!context_restored) {
+        BOOST_LOG(error) << "Couldn't restore GL context after cross-GPU pixel readback";
+        return std::nullopt;
+      }
+      if (!read_ok) {
+        return std::nullopt;
+      }
+      auto uploaded = upload_rgba_pixels(display, input.width, input.height, cross_gpu_pixels);
+      if (uploaded) {
+        cross_gpu_node = node;
+        cross_gpu_fourcc = input.fourcc;
+        cross_gpu_modifier = input.modifier;
+        cross_gpu_mode = cross_gpu_mode_e::readback;
+        if (!cross_gpu_logged) {
+          BOOST_LOG(info) << "Using cached-RAM cross-GPU DMA-BUF bridge via " << node;
+          cross_gpu_logged = true;
+        }
+      }
+      return uploaded;
+    };
+
+    // Fast path for hybrid GPUs: once a capture modifier is proven to require
+    // detiling on the capture render node, reuse that bridge directly without
+    // repeating a doomed direct import and error log on every frame.
+    if (!cross_gpu_node.empty() &&
+        cross_gpu_mode != cross_gpu_mode_e::none &&
+        surface.fourcc == cross_gpu_fourcc &&
+        surface.modifier == cross_gpu_modifier) {
+      auto bridged = cross_gpu_mode == cross_gpu_mode_e::prime
+        ? try_cross_gpu_prime(cross_gpu_node, surface)
+        : try_cross_gpu_readback(cross_gpu_node, surface);
+      if (bridged) {
+        return bridged;
+      }
+      if (!context_restored) {
+        return std::nullopt;
+      }
+      cross_gpu_node.clear();
+      cross_gpu_mode = cross_gpu_mode_e::none;
+    }
+#endif
     auto copy_source = [&](const auto &input) -> std::optional<rgb_t> {
 #if defined(__linux__)
       // Don't overwrite a snapshot still sampled by the previous conversion.
@@ -710,7 +865,44 @@ namespace egl {
         BOOST_LOG(info) << "Using GPU DMA-BUF snapshot fallback for capture";
         snapshot_logged = true;
       }
-      return imported;
+      if (imported) {
+        return imported;
+      }
+
+      // Hybrid GPU fallback (e.g. AMD/Intel scanout -> NVIDIA NVENC): detile
+      // the vendor-tiled DMA-BUF on the capture GPU, preferring zero-copy PRIME
+      // import into the encoder GPU and falling back to fast cached-RAM readback.
+      std::vector<std::string> candidates;
+      if (!capture_render_device.empty() && capture_render_device.starts_with("/dev/dri/renderD")) {
+        candidates.push_back(capture_render_device);
+      }
+      std::error_code ec;
+      for (const auto &entry : std::filesystem::directory_iterator("/dev/dri", ec)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with("renderD")) {
+          continue;
+        }
+        const auto path = entry.path().string();
+        if (std::ranges::find(candidates, path) == candidates.end()) {
+          candidates.push_back(path);
+        }
+      }
+      for (const auto &node : candidates) {
+        if (auto bridged = try_cross_gpu_prime(node, input)) {
+          return bridged;
+        }
+        if (!context_restored) {
+          return std::nullopt;
+        }
+      }
+      for (const auto &node : candidates) {
+        if (auto bridged = try_cross_gpu_readback(node, input)) {
+          return bridged;
+        }
+        if (!context_restored) {
+          return std::nullopt;
+        }
+      }
 #endif
       return std::nullopt;
     };
