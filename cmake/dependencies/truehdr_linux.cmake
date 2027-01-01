@@ -1,7 +1,15 @@
 # The native C API needs no SDK headers or Python at runtime. Retain the pinned
 # wheel's layout/SONAMEs, licenses and provenance in the immutable library tree.
 option(SUNSHINE_ENABLE_NV_TRUEHDR "Enable native NVIDIA TrueHDR on Linux" ON)
-if(SUNSHINE_ENABLE_NV_TRUEHDR AND CUDA_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+option(SUNSHINE_ENABLE_NV_TRUEHDR_DRIVER_API
+    "Enable Linux NVIDIA TrueHDR without nvcc via CUDA Driver API PTX (downloads pinned NVIDIA VFX runtime)" OFF)
+set(_sunshine_truehdr_cuda_ready OFF)
+if(CUDA_FOUND)
+    set(_sunshine_truehdr_cuda_ready ON)
+elseif(SUNSHINE_CUDA_DRIVER_API AND SUNSHINE_ENABLE_NV_TRUEHDR_DRIVER_API)
+    set(_sunshine_truehdr_cuda_ready ON)
+endif()
+if(SUNSHINE_ENABLE_NV_TRUEHDR AND _sunshine_truehdr_cuda_ready AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(SUNSHINE_TRUEHDR_LINUX_ROOT "${CMAKE_BINARY_DIR}/truehdr-runtime" CACHE PATH "Extracted pinned NVIDIA VFX runtime")
     if(NOT EXISTS "${SUNSHINE_TRUEHDR_LINUX_ROOT}/runtime-provenance.txt")
@@ -20,9 +28,14 @@ if(SUNSHINE_ENABLE_NV_TRUEHDR AND CUDA_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Lin
             message(FATAL_ERROR "Pinned TrueHDR runtime is missing ${_truehdr_library}")
         endif()
     endforeach()
+    if(CUDA_FOUND)
+        set(_sunshine_truehdr_peak_source "${CMAKE_SOURCE_DIR}/src/platform/linux/truehdr_peak.cu")
+    else()
+        set(_sunshine_truehdr_peak_source "${CMAKE_SOURCE_DIR}/src/platform/linux/truehdr_peak_driver.cpp")
+    endif()
     add_library(linux-truehdr STATIC "${CMAKE_SOURCE_DIR}/src/platform/linux/truehdr.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/truehdr_gl.cpp"
-        "${CMAKE_SOURCE_DIR}/src/platform/linux/truehdr_peak.cu")
+        "${_sunshine_truehdr_peak_source}")
     target_compile_features(linux-truehdr PUBLIC cxx_std_20)
     target_link_libraries(linux-truehdr PRIVATE glad ${CMAKE_DL_LIBS})
     list(APPEND PLATFORM_LIBRARIES linux-truehdr)

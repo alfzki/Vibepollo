@@ -1546,6 +1546,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
     add_test(NAME test_component_linux_touch_map COMMAND test_linux_touch_map)
     set_tests_properties(test_component_linux_touch_map PROPERTIES LABELS "component" TIMEOUT 15)
 
+    add_executable(test_linux_gnome_touch_map
+        "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_touch_map.c")
+    target_link_libraries(test_linux_gnome_touch_map PRIVATE PkgConfig::TEST_GIO)
+    add_test(NAME test_component_linux_gnome_touch_map COMMAND test_linux_gnome_touch_map)
+    set_tests_properties(test_component_linux_gnome_touch_map PROPERTIES LABELS "component" TIMEOUT 15)
+
+    if(TARGET vibepollo_app_focus)
+        add_executable(test_linux_gnome_focus
+            "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_focus.c")
+        target_link_libraries(test_linux_gnome_focus PRIVATE PkgConfig::TEST_GIO)
+        add_test(
+            NAME test_component_linux_gnome_focus
+            COMMAND test_linux_gnome_focus "$<TARGET_FILE:vibepollo_app_focus>")
+        set_tests_properties(test_component_linux_gnome_focus PROPERTIES LABELS "component" TIMEOUT 15)
+    endif()
+
     add_executable(test_linux_display_power
         "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_display_power.c")
     target_link_libraries(test_linux_display_power PRIVATE PkgConfig::TEST_GIO)
@@ -1606,6 +1622,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
     target_link_libraries(test_linux_gnome_display PRIVATE m)
     add_test(NAME test_component_linux_gnome_display COMMAND test_linux_gnome_display)
     set_tests_properties(test_component_linux_gnome_display PROPERTIES LABELS "component")
+
+    add_executable(test_linux_truehdr_peak_driver
+        "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_truehdr_peak_driver.cpp"
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/linux/truehdr_peak_driver.cpp")
+    target_include_directories(test_linux_truehdr_peak_driver PRIVATE "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+    target_compile_options(test_linux_truehdr_peak_driver PRIVATE -UNDEBUG)
+    target_link_libraries(test_linux_truehdr_peak_driver PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME test_component_linux_truehdr_peak_driver COMMAND test_linux_truehdr_peak_driver)
+    set_tests_properties(test_component_linux_truehdr_peak_driver PROPERTIES LABELS "component" TIMEOUT 15)
     if(SUNSHINE_TEST_PYTHON_EXECUTABLE)
         add_test(NAME test_component_linux_hyprland_backend
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_hyprland_backend.py"
