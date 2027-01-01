@@ -247,8 +247,6 @@ else()
                 vibepollo_provider_scan vibepollo_steam_launch vibepollo_display_power
                 vibepollo_gnome_display vibepollo_gnome_observer vibepollo_app_focus vibepollo_touch_map
                 RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
-        install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/selinux/vibepollo.te"
-                DESTINATION "${SUNSHINE_ASSETS_DIR}/selinux")
         install(FILES
                 "${CMAKE_SOURCE_DIR}/packaging/linux/gnome-extension/metadata.json"
                 "${CMAKE_SOURCE_DIR}/packaging/linux/gnome-extension/extension.js"

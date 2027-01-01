@@ -105,7 +105,7 @@ outputs only.)
 
 ## Fedora SELinux notes
 
-Fedora enforces SELinux by default. See
-[packaging/linux/selinux/README.md](../../packaging/linux/selinux/README.md)
-for installing the baseline `vibepollo.te` policy module without disabling
-SELinux.
+Keep SELinux Enforcing. No custom policy module is shipped; compatibility
+depends on the installed distribution policy. See
+[SELinux validation](../../packaging/linux/selinux/README.md) for diagnosing
+denials and the requirements for a future narrowly scoped policy.

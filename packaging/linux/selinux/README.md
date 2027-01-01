@@ -1,23 +1,31 @@
-# SELinux Policy for Vibepollo on Fedora Workstation
+# SELinux validation on Fedora Workstation
 
-Fedora runs SELinux in `Enforcing` mode by default. Rather than disabling
-SELinux, build and install the minimal `vibepollo` policy module:
+Keep SELinux in Enforcing mode. Vibepollo does not ship or install a custom
+SELinux policy module at present. The former experimental module granted
+permissions to the shared system domain `init_t` and generic device/runtime
+types; it must not be used as a workaround for GNOME integration.
 
-```bash
-checkmodule -M -m -o vibepollo.mod packaging/linux/selinux/vibepollo.te
-semodule_package -o vibepollo.pp -m vibepollo.mod
-sudo semodule -i vibepollo.pp
-```
+If you previously installed that experimental module manually, verify its
+identity with `sudo semodule -l` and remove it with
+`sudo semodule -r vibepollo` only if it is the obsolete module you installed.
+Package installation does not change administrator-managed SELinux policy.
 
-If live testing reports any remaining AVC denials on a specific Fedora release
-or GPU driver, inspect them directly:
-
-```bash
-sudo ausearch -m avc -ts recent | audit2allow
-```
-
-To remove the module later:
+For development, reproduce the affected operation on an Enforcing Fedora
+test system and inspect the actual denials:
 
 ```bash
-sudo semodule -r vibepollo
+getenforce
+sudo ausearch -m avc,user_avc -ts recent -i
 ```
+
+A custom policy, if necessary, must use dedicated Vibepollo process domains
+and file types, explicit transitions for the machine host and broker, and
+minimal permissions for the bound session sockets and specific devices.
+Preserve the existing UID, capability, and session-generation boundaries.
+Do not turn raw audit logs into policy automatically or grant additional
+permissions to `init_t`, generic runtime files, or generic character devices.
+
+Validate desktop and greeter binding, display restoration, capture, input,
+audio, login/logout and package lifecycle on a real Enforcing installation
+before publishing any replacement policy. Until that validation is complete,
+SELinux compatibility is conditional on the installed distribution policy.
