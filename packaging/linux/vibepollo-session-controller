@@ -560,8 +560,9 @@ gnome_invocation() {
     if output=$(gnome_unit_invocation "$unit" "$mode"); then
       /usr/bin/printf '%s\n' "$output"
       return 0
+    else
+      status=$?
     fi
-    status=$?
     if ((status == 4)); then
       /usr/bin/printf '%s\n' "$output"
       return 4

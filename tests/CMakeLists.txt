@@ -1623,6 +1623,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
     add_test(NAME test_component_linux_gnome_display COMMAND test_linux_gnome_display)
     set_tests_properties(test_component_linux_gnome_display PROPERTIES LABELS "component")
 
+    add_executable(test_linux_gnome_display_completion
+        "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_gnome_display_completion.c")
+    target_link_libraries(test_linux_gnome_display_completion PRIVATE PkgConfig::TEST_GIO m)
+    add_test(NAME test_component_linux_gnome_display_completion COMMAND test_linux_gnome_display_completion)
+    set_tests_properties(test_component_linux_gnome_display_completion PROPERTIES LABELS "component" TIMEOUT 15)
+
     add_executable(test_linux_truehdr_peak_driver
         "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_truehdr_peak_driver.cpp"
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/linux/truehdr_peak_driver.cpp")

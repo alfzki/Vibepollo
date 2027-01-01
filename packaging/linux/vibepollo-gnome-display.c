@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "vibepollo-gnome-display.h"
+#include "vibepollo-session-protocol.h"
 
 #include <gio/gio.h>
 #include <sys/prctl.h>
@@ -201,10 +202,36 @@ static bool query_mutter_state(GDBusConnection *bus, struct gnome_display_state 
   return ok;
 }
 
-static bool commit_mutter_state(GDBusConnection *bus,
-                                const struct gnome_display_state *state,
-                                bool *stale_serial,
-                                bool log_error) {
+// Only explicit rejections establish that the requested mutation was not
+// applied. A transport error, no reply, malformed reply, or an unclassified
+// remote failure cannot establish completion.
+static int mutter_apply_error_status(const GError *error, bool *stale_serial) {
+  if (stale_serial) *stale_serial = false;
+  if (!error || !g_dbus_error_is_remote_error(error)) {
+    return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+  }
+  if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS)) {
+    if (stale_serial && error->message && strstr(error->message, "stale information")) {
+      *stale_serial = true;
+    }
+    return 1;
+  }
+  if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER)) {
+    return 1;
+  }
+  return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+}
+
+static int commit_mutter_state(GDBusConnection *bus,
+                               const struct gnome_display_state *state,
+                               bool *stale_serial,
+                               bool log_error,
+                               int timeout_ms) {
   if (stale_serial) *stale_serial = false;
   GVariantBuilder logical_builder;
   g_variant_builder_init(&logical_builder, G_VARIANT_TYPE("a(iiduba(ssa{sv}))"));
@@ -257,21 +284,22 @@ static bool commit_mutter_state(GDBusConnection *bus,
   GError *error = NULL;
   GVariant *reply = g_dbus_connection_call_sync(
     bus, mutter_bus_name, mutter_object_path, mutter_interface,
-    "ApplyMonitorsConfig", params, NULL,
-    G_DBUS_CALL_FLAGS_NO_AUTO_START, 4000, NULL, &error
+    "ApplyMonitorsConfig", params, G_VARIANT_TYPE_UNIT,
+    G_DBUS_CALL_FLAGS_NO_AUTO_START, timeout_ms, NULL, &error
   );
   if (!reply) {
-    const bool is_stale = error && error->message && strstr(error->message, "stale information") != NULL;
+    bool is_stale = false;
+    const int status = mutter_apply_error_status(error, &is_stale);
     if (stale_serial) *stale_serial = is_stale;
     if (log_error || !is_stale) {
       fprintf(stderr, "vibepollo-gnome-display: applying config failed! %s\n",
               error ? error->message : "unknown error");
     }
     g_clear_error(&error);
-    return false;
+    return status;
   }
   g_variant_unref(reply);
-  return true;
+  return 0;
 }
 
 static bool is_disable_action_for_missing_monitor(const struct gnome_display_state *state,
@@ -355,12 +383,10 @@ int main(int argc, char **argv) {
       }
       bool stale_serial = false;
       const bool is_last = (attempt + 1 == max_attempts);
-      if (commit_mutter_state(bus, state, &stale_serial, is_last)) {
-        status = 0;
-        break;
-      }
-      if (!stale_serial) {
-        status = 1;
+      status = commit_mutter_state(bus, state, &stale_serial, is_last, 4000);
+      // Retry only an explicitly rejected stale serial. Never retry a mutation
+      // whose completion is unknown; propagate the protocol's exit status.
+      if (status != 1 || !stale_serial) {
         break;
       }
     }

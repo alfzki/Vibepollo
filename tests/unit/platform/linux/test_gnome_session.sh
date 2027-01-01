@@ -67,6 +67,8 @@ fixture_wayland=wayland-0
 fixture_xdisplay=:0
 fixture_xauthority=/run/user/1000/.mutter-Xwaylandauth.7FX303
 fixture_credential_ok=1
+fixture_query_failure=0
+fixture_peer_status=0
 fixture_active_unit=org.gnome.Shell@user.service
 fixture_cgroup=/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@user.service
 calls=$(mktemp)
@@ -86,6 +88,7 @@ user_systemctl() {
       printf 'WAYLAND_DISPLAY=%s\nDISPLAY=%s\nXAUTHORITY=%s\n' \
         "$fixture_wayland" "$fixture_xdisplay" "$fixture_xauthority" ;;
     *"show $fixture_active_unit"*)
+      ((fixture_query_failure == 0)) || return 1
       printf 'ActiveState=%s\nSubState=running\nMainPID=37517\nInvocationID=%s\nControlGroup=%s\n' \
         "$fixture_state" "$fixture_invocation" "$fixture_cgroup" ;;
     *org.gnome.Shell@*.service*)
@@ -100,7 +103,10 @@ user_unit_running() {
 }
 session_command_bounded() {
   case "$*" in
-    *'/usr/bin/python3 -I -c'*) printf 'socket-peer\n' >>"$calls"; printf '37517-123\n' ;;
+    *'/usr/bin/python3 -I -c'*)
+      printf 'socket-peer\n' >>"$calls"
+      ((fixture_peer_status == 0)) || return "$fixture_peer_status"
+      printf '37517-123\n' ;;
     *'/usr/bin/wayland-info'*) printf 'wayland-info\n' >>"$calls" ;;
     *'org.gnome.Mutter.DisplayConfig.GetCurrentState'*) printf 'mutter-display-config\n' >>"$calls" ;;
     *'/usr/bin/xdpyinfo'*) printf 'xdpyinfo\n' >>"$calls" ;;
@@ -194,6 +200,25 @@ if session_is_ready; then fail_test 'replacement GNOME Shell accepted under old 
 fixture_invocation=00000000000000000000000000000000
 if gnome_invocation; then fail_test 'zero invocation admitted'; fi
 fixture_invocation=${candidate_compositor%%-*}
+
+# The aggregator must distinguish transient query failures from confirmed
+# compositor loss, and propagate an invocation when only the socket probe fails.
+fixture_query_failure=1
+if result=$(gnome_invocation probe); then fail_test 'failed unit query accepted'; else code=$?; fi
+[[ "$code" == 1 ]] || fail_test "unit query failure became status $code"
+fixture_query_failure=0
+fixture_peer_status=1
+if result=$(gnome_invocation probe); then fail_test 'failed socket probe accepted'; else code=$?; fi
+[[ "$code" == 4 && "$result" == "$fixture_invocation" ]] ||
+  fail_test "retryable socket failure lost its invocation or status: $code $result"
+fixture_peer_status=3
+if result=$(gnome_invocation probe); then fail_test 'wrong socket peer accepted'; else code=$?; fi
+[[ "$code" == 3 ]] || fail_test "confirmed socket mismatch became status $code"
+fixture_peer_status=0
+fixture_state=inactive
+if result=$(gnome_invocation); then fail_test 'stopped compositor accepted'; else code=$?; fi
+[[ "$code" == 3 ]] || fail_test "confirmed compositor stop became status $code"
+fixture_state=active
 
 # Binding comparison & restart fencing
 candidate_session=42 candidate_groups=1000 candidate_display=wayland-0

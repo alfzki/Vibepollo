@@ -88,6 +88,8 @@ static int check_display_cancellation(void) {
   CHECK(display_worker_completion_status(status, true, false) == 126);
   CHECK(display_worker_completion_status(0, false, true) == 0);
   CHECK(display_worker_completion_status(1 << 8, false, true) == 1);
+  CHECK(display_worker_completion_status(VIBEPOLLO_SESSION_COMPLETION_UNKNOWN << 8, false, true) ==
+        VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
   CHECK(monotonic_milliseconds() - started < 1000);
   errno = 0;
   CHECK(waitpid(worker, &status, WNOHANG) < 0 && errno == ECHILD);
