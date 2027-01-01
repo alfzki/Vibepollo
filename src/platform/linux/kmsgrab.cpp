@@ -2672,6 +2672,12 @@ namespace platf {
             (int) crtc->width,
             (int) crtc->height,
           };
+          // Preserve the kernel connector name when machine-host KMS cannot
+          // connect to WAYLAND_DISPLAY directly, so native touch-map still
+          // resolves the target output (e.g. Virtual-1) automatically.
+          if (!it->second.connector_name.empty()) {
+            it->second.viewport.output_name = it->second.connector_name;
+          }
           if (!it->second.monitor_index) {
             it->second.monitor_index = count;
           }
