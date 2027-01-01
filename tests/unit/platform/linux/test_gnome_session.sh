@@ -24,7 +24,36 @@ desktop_backend=kwin
 if desktop_service_supported gdm-password; then
   fail_test "KWin backend accepted gdm-password"
 fi
-printf 'PASS: GNOME login service classification preserves KWin restrictions\n'
+if greeter_session_supported gdm greeter gdm-launch-environment; then
+  fail_test "KWin backend accepted GDM greeter"
+fi
+if greeter_session_supported gdm-greeter greeter gdm-launch-environment; then
+  fail_test "KWin backend accepted dynamic gdm-greeter"
+fi
+
+# GDM pre-login greeter classification (static gdm and GNOME 49+ dynamic gdm-greeter[-N])
+for backend in gnome gnome-kms; do
+  desktop_backend=$backend
+  desktop_user=fixture
+  desktop_uid=1000
+  for greeter_account in gdm gdm-greeter gdm-greeter-2 gdm-greeter-15; do
+    classify_session_role 60578 "$greeter_account" seat0 no wayland greeter yes active gdm-launch-environment ||
+      fail_test "$backend rejected GDM greeter account $greeter_account"
+    [[ "$candidate_role" == greeter ]] || fail_test "$backend did not classify $greeter_account as greeter"
+  done
+  for bad_account in plasmalogin gdm-greeter- gdm-greeter-abc other; do
+    if classify_session_role 60578 "$bad_account" seat0 no wayland greeter yes active gdm-launch-environment; then
+      fail_test "$backend accepted invalid greeter account $bad_account"
+    fi
+  done
+  if classify_session_role 60578 gdm-greeter seat0 no wayland user yes active gdm-launch-environment; then
+    fail_test "$backend accepted gdm-greeter with class=user"
+  fi
+  if classify_session_role 60578 gdm-greeter seat0 no wayland greeter yes active plasmalogin-greeter; then
+    fail_test "$backend accepted gdm-greeter with wrong service"
+  fi
+done
+printf 'PASS: GNOME desktop and GDM greeter classification preserves KWin restrictions\n'
 )
 
 # 2. GNOME Shell readiness (org.gnome.Shell@user.service & @wayland.service),
@@ -108,6 +137,46 @@ fixture_credential_ok=1
 fixture_active_unit=org.gnome.Shell@wayland.service
 fixture_cgroup=/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service
 session_is_ready || fail_test 'org.gnome.Shell@wayland.service fallback rejected'
+
+# GDM Pre-Login greeter readiness (GNOME 49+ org.gnome.Shell@gdm.service & GNOME 46-48 fallback)
+: >"$calls"
+candidate_user=gdm-greeter candidate_uid=60578 candidate_gid=60578
+candidate_home=/run/gdm/home candidate_runtime=/run/user/60578 candidate_role=greeter
+candidate_backend=gnome candidate_compositor=$fixture_invocation-37517-123
+fixture_active_unit=org.gnome.Shell@gdm.service
+fixture_cgroup=/user.slice/user-60578.slice/user@60578.service/session.slice/org.gnome.Shell@gdm.service
+/usr/bin/setpriv() {
+  case "$*" in
+    *'/usr/bin/stat -c %u'*) printf '60578\n' ;;
+    *) return 0 ;;
+  esac
+}
+read_user_environment || fail_test 'GDM greeter Wayland environment rejected'
+[[ "$candidate_display" == wayland-0 && -z "$candidate_xdisplay" && -z "$candidate_xauthority" ]] ||
+  fail_test 'GDM greeter did not strip X11 credentials'
+session_is_ready || fail_test 'ready GDM greeter (org.gnome.Shell@gdm.service) rejected'
+grep -qx 'graphical-session.target' "$calls" || fail_test 'GDM greeter missing graphical-session.target check'
+grep -qx 'gnome-session.target' "$calls" || fail_test 'GDM greeter missing gnome-session.target check'
+grep -qx 'mutter-display-config' "$calls" || fail_test 'GDM greeter missing Mutter DisplayConfig D-Bus probe'
+if grep -qx 'xdpyinfo' "$calls"; then
+  fail_test 'GDM greeter invoked xdpyinfo'
+fi
+fixture_active_unit=org.gnome.Shell@wayland.service
+fixture_cgroup=/user.slice/user-60578.slice/user@60578.service/session.slice/org.gnome.Shell@wayland.service
+session_is_ready || fail_test 'ready GDM greeter (org.gnome.Shell@wayland.service) rejected'
+
+# Restore desktop fixture state for security fencing tests below.
+candidate_user=fixture candidate_uid=1000 candidate_gid=1000
+candidate_home=/home/fixture candidate_runtime=/run/user/1000 candidate_role=desktop
+candidate_backend=gnome-kms candidate_compositor=$fixture_invocation-37517-123
+fixture_active_unit=org.gnome.Shell@wayland.service
+fixture_cgroup=/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service
+/usr/bin/setpriv() {
+  case "$*" in
+    *'/usr/bin/stat -c %u'*) printf '1000\n' ;;
+    *) return 0 ;;
+  esac
+}
 
 # Security fencing: path traversal, wrong cgroup, stopped compositor, changed invocation
 fixture_wayland=../../untrusted
@@ -199,5 +268,16 @@ printf 'PASS: GNOME Shell readiness, Mutter DisplayConfig probe, Xwayland handli
     printf "session=42\ngeneration=3\nuser=fixture\nuid=1000\ngid=1000\nhome=/home/fixture\nruntime=/run/user/1000\ndisplay=wayland-0\n${invalid}\ngroups=1000\nrole=desktop\nbackend=gnome-kms\ncompositor=fa9b810b24ac4bef9c8a064201c05083-37517-123\n" >"$fixture_session"
     if (load_session) 2>/dev/null; then fail_test "invalid GNOME X11 record accepted: $invalid"; fi
   done
+
+  # GDM pre-login greeter session records (Wayland-only required)
+  /usr/bin/getent() { printf 'gdm-greeter:x:60578:60578:GNOME Display Manager Greeter:/run/gdm/home:/sbin/nologin\n'; }
+  for backend in gnome gnome-kms; do
+    printf "session=c1\ngeneration=1\nuser=gdm-greeter\nuid=60578\ngid=60578\nhome=/run/gdm/home\nruntime=/run/user/60578\ndisplay=wayland-0\nxdisplay=\nxauthority=\ngroups=60578\nrole=greeter\nbackend=%s\ncompositor=fa9b810b24ac4bef9c8a064201c05083-37517-123\n" "$backend" >"$fixture_session"
+    load_session || fail_test "valid GDM greeter record rejected for backend $backend"
+    [[ "$session_role" == greeter && "$session_backend" == "$backend" && "$session_user" == gdm-greeter ]] ||
+      fail_test "GDM greeter fields lost for backend $backend"
+  done
+  printf 'session=c1\ngeneration=1\nuser=gdm-greeter\nuid=60578\ngid=60578\nhome=/run/gdm/home\nruntime=/run/user/60578\ndisplay=wayland-0\nxdisplay=:0\nxauthority=/run/user/60578/.mutter-Xwaylandauth.ABC\ngroups=60578\nrole=greeter\nbackend=gnome\ncompositor=fa9b810b24ac4bef9c8a064201c05083-37517-123\n' >"$fixture_session"
+  if (load_session) 2>/dev/null; then fail_test 'GDM greeter record with X11 credentials was accepted'; fi
 )
 printf 'PASS: GNOME machine-host policy preservation and session record validation\n'

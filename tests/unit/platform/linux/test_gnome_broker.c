@@ -37,12 +37,18 @@ int main(void) {
   strcpy(identity.x_display, ":0");
   assert(valid_backend_identity(&identity));
 
-  // Zero invocation or greeter role must fail closed.
+  // Zero invocation must fail closed.
   strcpy(identity.compositor, "00000000000000000000000000000000-37517-123");
   assert(!valid_backend_identity(&identity));
   strcpy(identity.compositor, "fa9b810b24ac4bef9c8a064201c05083-37517-123");
+
+  // GDM greeter role must be Wayland-only (no X11 credentials).
   strcpy(identity.role, "greeter");
-  assert(!valid_backend_identity(&identity));
+  assert(!valid_backend_identity(&identity));  // Still has DISPLAY + Xauthority.
+  identity.x_display[0] = 0;
+  identity.xauthority[0] = 0;
+  assert(valid_backend_identity(&identity));
+  assert(validate_xauthority(&identity));
   strcpy(identity.role, "desktop");
 
   // KDE-only display/power operations must be rejected before identity drop.
@@ -113,6 +119,39 @@ int main(void) {
     assert(identity_boundary_calls == 1);  // Reaches identity drop for Mutter helper.
   }
 
-  puts("PASS: explicit GNOME and GNOME KMS identity and broker operation boundaries");
+  // GDM pre-login greeter on full gnome backend allows display/power/observer/
+  // audio operations and rejects desktop-only operations before identity drop.
+  strcpy(identity.role, "greeter");
+  identity.x_display[0] = 0;
+  identity.xauthority[0] = 0;
+  assert(valid_backend_identity(&identity));
+  {
+    char *query[] = {"broker", "display-query", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(2, query, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 1);
+
+    char *power[] = {"broker", "display-power", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(2, power, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 1);
+
+    char *steam_greeter[] = {"broker", "steam", "3259780", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(3, steam_greeter, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 0);
+
+    char *app_greeter[] = {"broker", "app", "setsid steam steam://open/bigpicture", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(3, app_greeter, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 0);
+
+    char *scan_greeter[] = {"broker", "provider-steam-scan", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(2, scan_greeter, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 0);
+  }
+
+  puts("PASS: explicit GNOME, GNOME KMS, and GDM greeter identity and broker boundaries");
   return 0;
 }
