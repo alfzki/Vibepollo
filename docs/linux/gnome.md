@@ -36,16 +36,40 @@ Use a local GNOME Wayland desktop session on `seat0`, started by GDM
 The session controller verifies:
 - `graphical-session.target` and `gnome-session.target` are active;
 - `org.gnome.Shell@user.service` (GNOME 49+, e.g., Fedora 45 / GNOME 51) or
-  `org.gnome.Shell@wayland.service` (GNOME 46–48) is active and owns the
-  Wayland socket peer in its systemd cgroup;
+  `org.gnome.Shell@wayland.service` (GNOME 46–48) for desktop sessions — and
+  `org.gnome.Shell@gdm.service` (GNOME 49+) or `org.gnome.Shell@wayland.service`
+  (GNOME 46–48) for GDM greeter sessions — is active and owns the Wayland
+  socket peer in its systemd cgroup;
 - `org.gnome.Mutter.DisplayConfig.GetCurrentState` responds on the session bus;
 - Mutter's published `DISPLAY` and private `/run/user/$UID/.mutter-Xwaylandauth.*`
-  credentials when Xwayland is active (if Xwayland has not started, the session
-  remains Wayland-only).
+  credentials when Xwayland is active on a desktop session (Wayland-only
+  desktop sessions and all GDM greeter sessions leave X11 credentials empty).
 
-Pre-login GDM greeter streaming (`user=gdm`, `service=gdm-launch-environment`)
-is not yet enabled; the session classifier preserves a dedicated
-`greeter_session_supported()` hook for future GDM pre-login support.
+## GDM Pre-Login (Greeter) Streaming
+
+Both `desktop_backend=gnome` and `desktop_backend=gnome-kms` support streaming
+from the GDM Wayland login screen (`Class=greeter`,
+`Service=gdm-launch-environment`), covering:
+- GNOME 49+ dynamic greeter accounts (`gdm-greeter`, `gdm-greeter-<N>`)
+  allocated via `systemd-userdbd` (such as Fedora 45 / GNOME 51);
+- GNOME 46–48 static `gdm` greeter accounts.
+
+At the login screen, the broker restricts requests to display, power, observer,
+and audio operations only (no desktop application, Steam, Lutris, or provider
+launches). Once you log in, the session controller quiesces the greeter host
+and seamlessly rebinds to your desktop session, handing off any pending
+virtual-display restoration state.
+
+## NVIDIA NVENC & Hybrid GPU Support
+
+On Linux systems with the NVIDIA proprietary driver (e.g., Fedora RPMFusion
+`xorg-x11-drv-nvidia-cuda-libs`, providing `libcuda.so.1` and
+`libnvidia-encode.so.1`), Vibepollo builds full GL/DMA-BUF → CUDA → NVENC
+support (`nvenc` native and `nvenc_legacy` FFmpeg encoders — H.264, HEVC,
+HEVC 10-bit HDR, and AV1) using the dynamically loaded CUDA Driver API without
+requiring the full CUDA Toolkit (`nvcc`) at build time. On hybrid AMD/Intel +
+NVIDIA laptops, set `encoder = nvenc` (and `capture = kms`) to encode either
+virtual displays (`Virtual-1`) or physical outputs via NVIDIA NVENC.
 
 ## Configuration
 

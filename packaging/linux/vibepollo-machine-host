@@ -696,10 +696,14 @@ load_session() {
   [[ "$account_name" == "$session_user" && "$account_uid" == "$session_uid" &&
      "$account_gid" == "$session_gid" && "$account_home" == "$session_home" ]] || fail 'session account does not match the trusted record'
   [[ "$session_backend" == kwin && -z "$session_compositor" ||
-     ("$session_backend" == hyprland-kms || "$session_backend" == gnome || "$session_backend" == gnome-kms) && "$session_role" == desktop &&
+     "$session_backend" == hyprland-kms && "$session_role" == desktop &&
+     "$session_compositor" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ && "$session_compositor" != 00000000000000000000000000000000-* ||
+     ("$session_backend" == gnome || "$session_backend" == gnome-kms) && ("$session_role" == desktop || "$session_role" == greeter) &&
      "$session_compositor" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ && "$session_compositor" != 00000000000000000000000000000000-* ]] ||
     fail 'invalid backend record'
-  if [[ "$session_role" == desktop && "$session_backend" == kwin ]]; then
+  if [[ "$session_role" == greeter ]]; then
+    [[ -z "$session_xdisplay" && -z "$session_xauthority" ]] || fail 'Wayland-only record must not contain X11 credentials'
+  elif [[ "$session_role" == desktop && "$session_backend" == kwin ]]; then
     [[ "$session_xdisplay" =~ ^:[0-9]+(\.[0-9]+)?$ && "$session_xauthority" == "$session_runtime"/* &&
        "$session_xauthority" != */../* && "$session_xauthority" != */.. ]] || fail 'desktop X11 record is invalid'
   elif [[ "$session_backend" == gnome || "$session_backend" == gnome-kms ]]; then
@@ -905,7 +909,10 @@ run_host() {
     # The Web UI must stay reachable from the LAN at the login screen: nobody
     # can open a browser on the greeter itself, and pairing a new Moonlight
     # client needs the PIN entered there. The Web UI login still gates it.
-    overrides+=('min_log_level=info' 'virtual_display_mode=shared' 'virtual_display_layout=exclusive' 'dd_config_revert_on_disconnect=enabled' 'dd_config_revert_delay=0' 'origin_web_ui_allowed=lan' 'session_history_enabled=disabled' 'frame_limiter_enable=false' 'file_apps=/usr/share/vibepollo/prelogin/apps.json'); fi
+    if [[ "$session_backend" != gnome-kms ]]; then
+      overrides+=('virtual_display_mode=shared' 'virtual_display_layout=exclusive' 'dd_config_revert_on_disconnect=enabled' 'dd_config_revert_delay=0')
+    fi
+    overrides+=('min_log_level=info' 'origin_web_ui_allowed=lan' 'session_history_enabled=disabled' 'frame_limiter_enable=false' 'file_apps=/usr/share/vibepollo/prelogin/apps.json'); fi
   request_host_shutdown() {
     shutting_down=1
     # A signal can arrive before the background child's PID is assigned. Keep

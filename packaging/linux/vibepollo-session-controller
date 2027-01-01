@@ -72,12 +72,23 @@ desktop_service_supported() {
       ;;
   esac
 }
-# Greeter support currently covers Plasma Login Manager; future GDM pre-login
-# streaming (user=gdm, service=gdm-launch-environment) plugs in here.
+gdm_greeter_user() {
+  # GNOME 49+ (including Fedora 45 / GNOME 51) allocates dynamic gdm-greeter /
+  # gdm-greeter-<N> accounts via systemd-userdbd; GNOME 46-48 runs the static
+  # gdm account.
+  [[ "$1" =~ ^(gdm|gdm-greeter(-[0-9]+)?)$ ]]
+}
+# Greeter support covers Plasma Login Manager for KWin/Hyprland backends and
+# GDM (gdm / gdm-greeter-<N>, service=gdm-launch-environment) for GNOME.
 greeter_session_supported() {
   local observed_name=$1 observed_class=$2 observed_service=$3
-  [[ "$observed_name" == "$greeter_user" && "$observed_class" == greeter &&
-     "$observed_service" == plasmalogin-greeter ]]
+  if is_gnome_backend "$desktop_backend"; then
+    [[ "$observed_class" == greeter && "$observed_service" == gdm-launch-environment ]] &&
+      gdm_greeter_user "$observed_name"
+  else
+    [[ "$observed_name" == "$greeter_user" && "$observed_class" == greeter &&
+       "$observed_service" == plasmalogin-greeter ]]
+  fi
 }
 valid_uid() { [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]; }
 valid_session_id() { [[ "$1" =~ ^[A-Za-z0-9_.-]+$ ]]; }
@@ -225,7 +236,9 @@ observe_active_session() {
   IFS=: read -r candidate_user _ candidate_uid candidate_gid _ candidate_home _ <<<"$entry"
   [[ "$candidate_user" == "$observed_name" && "$candidate_uid" == "$observed_user" &&
      "$candidate_gid" =~ ^[0-9]+$ && "$candidate_home" == /* ]] || return 1
-  [[ "$candidate_role" != desktop ]] || candidate_backend=$desktop_backend
+  if [[ "$candidate_role" == desktop ]] || is_gnome_backend "$desktop_backend"; then
+    candidate_backend=$desktop_backend
+  fi
   candidate_runtime=/run/user/$candidate_uid
   [[ -d "$candidate_runtime" && ! -L "$candidate_runtime" ]] || return 1
   [[ $(/usr/bin/stat -c '%u' -- "$candidate_runtime") == "$candidate_uid" ]] || return 1
@@ -535,10 +548,15 @@ gnome_unit_invocation() {
 }
 
 gnome_invocation() {
-  # GNOME 49+ (including Fedora 45 / GNOME 51) runs org.gnome.Shell@user.service;
-  # GNOME 46-48 runs org.gnome.Shell@wayland.service. Check both fixed units.
+  # GNOME 49+ (including Fedora 45 / GNOME 51) runs org.gnome.Shell@user.service
+  # for desktop sessions and org.gnome.Shell@gdm.service for GDM greeters;
+  # GNOME 46-48 runs org.gnome.Shell@wayland.service for both.
   local mode=${1:-} unit output status=0 saw_query_failure=0
-  for unit in org.gnome.Shell@user.service org.gnome.Shell@wayland.service; do
+  local -a units=(org.gnome.Shell@user.service org.gnome.Shell@wayland.service)
+  if [[ "$candidate_role" == greeter ]]; then
+    units=(org.gnome.Shell@gdm.service org.gnome.Shell@wayland.service)
+  fi
+  for unit in "${units[@]}"; do
     if output=$(gnome_unit_invocation "$unit" "$mode"); then
       /usr/bin/printf '%s\n' "$output"
       return 0
@@ -665,9 +683,14 @@ session_is_ready() {
   /usr/bin/setpriv --reuid "$candidate_uid" --regid "$candidate_gid" --init-groups --no-new-privs -- \
     /usr/bin/test ! -L "$candidate_runtime/bus" || return 1
   if [[ "$candidate_role" == greeter ]]; then
-    user_unit_running plasma-login-wayland.target || return 1
-    user_unit_running plasma-login-kwin_wayland.service || return 1
-    user_unit_running plasma-login.service || return 1
+    if is_gnome_backend "$candidate_backend"; then
+      user_unit_running graphical-session.target || return 1
+      user_unit_running gnome-session.target || return 1
+    else
+      user_unit_running plasma-login-wayland.target || return 1
+      user_unit_running plasma-login-kwin_wayland.service || return 1
+      user_unit_running plasma-login.service || return 1
+    fi
   elif [[ "$candidate_backend" == hyprland-kms ]]; then
     user_unit_running graphical-session.target || return 1
     user_unit_running wayland-session@hyprland.desktop.target || return 1
@@ -802,7 +825,11 @@ read_session_record() {
   fi
   ((${#record[@]} == 14)) || return 1
   [[ "${record[backend]}" == kwin && -z "${record[compositor]}" ||
-     ("${record[backend]}" == hyprland-kms || "${record[backend]}" == gnome || "${record[backend]}" == gnome-kms) && "${record[role]}" == desktop &&
+     "${record[backend]}" == hyprland-kms && "${record[role]}" == desktop &&
+     "${record[compositor]}" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ &&
+     "${record[compositor]}" != 00000000000000000000000000000000-* ||
+     ("${record[backend]}" == gnome || "${record[backend]}" == gnome-kms) &&
+     ("${record[role]}" == desktop || "${record[role]}" == greeter) &&
      "${record[compositor]}" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ &&
      "${record[compositor]}" != 00000000000000000000000000000000-* ]] || return 1
   [[ "${record[generation]}" =~ ^[1-9][0-9]*$ ]]
@@ -1317,7 +1344,7 @@ reconcile_once() {
       fi
     elif ((observed_status == 2)); then
       if is_gnome_backend "$desktop_backend"; then
-        announce unsupported-session "active graphical session is not the configured desktop ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by GDM, Plasma Login Manager, or SDDM); host is off"
+        announce unsupported-session "active graphical session is not the configured desktop or GDM greeter ($rejected_session; expected desktop user $desktop_user or GDM greeter using $desktop_backend on a Wayland session); host is off"
       else
         announce unsupported-session "active graphical session is not the configured desktop or greeter ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by Plasma Login Manager or SDDM); host is off"
       fi

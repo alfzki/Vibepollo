@@ -258,11 +258,13 @@ static bool hyprland_kms_identity(const struct session_identity *identity) {
 }
 
 static bool gnome_kms_identity(const struct session_identity *identity) {
-  return !strcmp(identity->backend, "gnome-kms") && !strcmp(identity->role, "desktop");
+  return !strcmp(identity->backend, "gnome-kms") &&
+         (!strcmp(identity->role, "desktop") || !strcmp(identity->role, "greeter"));
 }
 
 static bool gnome_full_identity(const struct session_identity *identity) {
-  return !strcmp(identity->backend, "gnome") && !strcmp(identity->role, "desktop");
+  return !strcmp(identity->backend, "gnome") &&
+         (!strcmp(identity->role, "desktop") || !strcmp(identity->role, "greeter"));
 }
 
 static bool is_gnome_identity(const struct session_identity *identity) {
@@ -293,6 +295,11 @@ static bool valid_backend_identity(const struct session_identity *identity) {
     return valid_compositor_identity(identity->compositor) && !identity->xauthority[0];
   }
   if (is_gnome_identity(identity)) {
+    if (!strcmp(identity->role, "greeter")) {
+      // GDM greeter sessions are Wayland-only and never carry X11 credentials.
+      return valid_compositor_identity(identity->compositor) &&
+             !identity->x_display[0] && !identity->xauthority[0];
+    }
     // Mutter publishes both DISPLAY and a private Xauthority when Xwayland is
     // active, or leaves both empty in a Wayland-only session.
     return valid_compositor_identity(identity->compositor) &&
