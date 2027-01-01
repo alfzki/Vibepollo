@@ -13,12 +13,25 @@ GNOME Shell 51):
      `vibepollo-display-power --gnome` (`org.gnome.SessionManager.Inhibit`).
    - Real-time monitor topology and DPMS state monitoring via
      `vibepollo-gnome-observer` (`MonitorsChanged` and `PowerSaveMode`).
+   - Per-monitor virtual touchscreen mapping via `vibepollo-touch-map`
+     (reads the target connector's `[vendor, product, serial]` from Mutter
+     `DisplayConfig` and writes `org.gnome.desktop.peripherals.touchscreen`
+     for Vibepollo's `0xBEEF:0xDEAD` virtual touch device only).
    - PipeWire audio, virtual input, and Steam / Big Picture / Lutris launches
      when Mutter's Xwayland `DISPLAY` and private `.mutter-Xwaylandauth.*`
      credentials are bound.
-   - KWin-specific window-focus scripting (`managed-focus` /
-     `rtx-hdr-foreground`) is cleanly rejected because GNOME Shell does not
-     expose an unprivileged window scripting interface.
+   - Optional managed game-window focus (`managed-focus`) and RTX HDR
+     foreground-window detection (`rtx-hdr-foreground`) via the packaged
+     GNOME Shell helper extension `vibepollo-focus@nonary.github.io`:
+
+     ```bash
+     gnome-extensions enable vibepollo-focus@nonary.github.io
+     ```
+
+     The extension is strictly opt-in, exposes only `Query` and `Activate` on
+     the user's session D-Bus (`dev.vibepollo.GnomeFocus`), and never evaluates
+     arbitrary JavaScript. If left disabled, streaming continues normally
+     without window-focus automation.
 
 2. **`desktop_backend=gnome-kms`** — Minimal physical-display fallback:
    - Captures an existing physical **SDR** output via KMS (`capture=kms`),
@@ -60,7 +73,7 @@ launches). Once you log in, the session controller quiesces the greeter host
 and seamlessly rebinds to your desktop session, handing off any pending
 virtual-display restoration state.
 
-## NVIDIA NVENC & Hybrid GPU Support
+## NVIDIA NVENC, RTX HDR & Hybrid GPU Support
 
 On Linux systems with the NVIDIA proprietary driver (e.g., Fedora RPMFusion
 `xorg-x11-drv-nvidia-cuda-libs`, providing `libcuda.so.1` and
@@ -70,6 +83,13 @@ HEVC 10-bit HDR, and AV1) using the dynamically loaded CUDA Driver API without
 requiring the full CUDA Toolkit (`nvcc`) at build time. On hybrid AMD/Intel +
 NVIDIA laptops, set `encoder = nvenc` (and `capture = kms`) to encode either
 virtual displays (`Virtual-1`) or physical outputs via NVIDIA NVENC.
+
+To also bundle **NVIDIA RTX HDR (`SUNSHINE_ENABLE_NV_TRUEHDR`)** in a build
+without `nvcc`, pass `-DSUNSHINE_ENABLE_NV_TRUEHDR_DRIVER_API=ON` at CMake
+configure time (this downloads the pinned ~600 MB NVIDIA VFX runtime wheel and
+compiles the peak-correction LUT kernel via CUDA Driver API PTX). Enable the
+optional `vibepollo-focus@nonary.github.io` GNOME Shell extension so RTX HDR
+can detect when a configured game is in the foreground.
 
 ## Configuration
 
