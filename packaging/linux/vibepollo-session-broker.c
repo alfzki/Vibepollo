@@ -1384,13 +1384,10 @@ static bool gnome_kms_request_supported(const struct session_identity *identity,
 }
 
 static bool gnome_full_request_supported(const struct session_identity *identity, const char *operation) {
-  // GNOME Shell does not expose KWin-style window scripting for managed focus
-  // or RTX HDR foreground probing. All display, power, observer, audio,
-  // provider, and app operations are supported; X11 game launchers require
-  // Mutter's bound Xwayland credentials.
-  if (!strcmp(operation, "managed-focus") || !strcmp(operation, "rtx-hdr-foreground")) {
-    return false;
-  }
+  // All display, power, observer, audio, provider, app, touch-map, and
+  // optional GNOME Shell focus/foreground operations are supported on desktop
+  // sessions (greeter restrictions are enforced earlier in execute_request).
+  // X11 game launchers require Mutter's bound Xwayland credentials.
   if (!strcmp(operation, "steam") || !strcmp(operation, "steam-direct") ||
       !strcmp(operation, "lutris") || !strcmp(operation, "lutris-wayland-hdr")) {
     return identity->x_display[0] && identity->xauthority[0];

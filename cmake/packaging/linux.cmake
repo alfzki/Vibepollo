@@ -249,6 +249,10 @@ else()
                 RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
         install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/selinux/vibepollo.te"
                 DESTINATION "${SUNSHINE_ASSETS_DIR}/selinux")
+        install(FILES
+                "${CMAKE_SOURCE_DIR}/packaging/linux/gnome-extension/metadata.json"
+                "${CMAKE_SOURCE_DIR}/packaging/linux/gnome-extension/extension.js"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/gnome-shell/extensions/vibepollo-focus@nonary.github.io")
         if(TARGET vibepollo_display_observer)
             install(TARGETS vibepollo_display_observer
                     RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")

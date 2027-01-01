@@ -93,8 +93,8 @@ int main(void) {
   assert(gnome_kms_request_supported(&identity, "steam-direct"));
   assert(!gnome_kms_request_supported(&identity, "lutris-wayland-hdr"));
 
-  // Full gnome backend supports Mutter display-query/apply/power/wake/retain
-  // and HDR app launches, while rejecting KWin-only window scripting verbs.
+  // Full gnome backend supports Mutter display-query/apply/power/wake/retain,
+  // touch-map, HDR app launches, and optional GNOME Shell focus/foreground helpers.
   strcpy(identity.backend, "gnome");
   assert(valid_backend_identity(&identity));
   assert(gnome_full_request_supported(&identity, "display-query"));
@@ -103,16 +103,21 @@ int main(void) {
   assert(gnome_full_request_supported(&identity, "display-wake"));
   assert(gnome_full_request_supported(&identity, "display-retain"));
   assert(gnome_full_request_supported(&identity, "display-observe"));
+  assert(gnome_full_request_supported(&identity, "touch-map"));
   assert(gnome_full_request_supported(&identity, "app-wayland-hdr"));
   assert(gnome_full_request_supported(&identity, "steam"));
   assert(gnome_full_request_supported(&identity, "lutris-wayland-hdr"));
-  assert(!gnome_full_request_supported(&identity, "managed-focus"));
-  assert(!gnome_full_request_supported(&identity, "rtx-hdr-foreground"));
+  assert(gnome_full_request_supported(&identity, "managed-focus"));
+  assert(gnome_full_request_supported(&identity, "rtx-hdr-foreground"));
   {
     char *focus[] = {"broker", "managed-focus", "steam", "3259780", "5", "30", "1", NULL};
     identity_boundary_calls = 0;
     assert(execute_request(7, focus, &identity, getgid()) == 126);
-    assert(identity_boundary_calls == 0);
+    assert(identity_boundary_calls == 1);  // Reaches identity drop for app-focus helper.
+    char *fg[] = {"broker", "rtx-hdr-foreground", "executable", "vkcube", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(4, fg, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 1);
     char *query[] = {"broker", "display-query", NULL};
     identity_boundary_calls = 0;
     assert(execute_request(2, query, &identity, getgid()) == 126);
@@ -135,6 +140,16 @@ int main(void) {
     identity_boundary_calls = 0;
     assert(execute_request(2, power, &identity, getgid()) == 126);
     assert(identity_boundary_calls == 1);
+
+    char *focus_greeter[] = {"broker", "managed-focus", "steam", "3259780", "5", "30", "1", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(7, focus_greeter, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 0);
+
+    char *fg_greeter[] = {"broker", "rtx-hdr-foreground", "executable", "vkcube", NULL};
+    identity_boundary_calls = 0;
+    assert(execute_request(4, fg_greeter, &identity, getgid()) == 126);
+    assert(identity_boundary_calls == 0);
 
     char *steam_greeter[] = {"broker", "steam", "3259780", NULL};
     identity_boundary_calls = 0;

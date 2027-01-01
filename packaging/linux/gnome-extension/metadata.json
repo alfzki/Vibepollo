@@ -1,0 +1,15 @@
+{
+  "uuid": "vibepollo-focus@nonary.github.io",
+  "name": "Vibepollo Focus Helper",
+  "description": "Optional, tightly scoped D-Bus helper allowing Vibepollo to observe the foreground application PID (for RTX HDR) and focus managed Steam/Lutris game windows on GNOME Wayland.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version": 1,
+  "url": "https://github.com/Nonary/Vibepollo"
+}

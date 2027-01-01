@@ -23,11 +23,23 @@ namespace {
     cancelled = 1;
   }
 
-  // Every focus attempt is a short-lived script. Even abrupt worker teardown
-  // cannot leave a compositor timer that keeps stealing focus.
-  class kwin_focus {
+  bool parse_focus_json(const char *raw, nlohmann::json &out) {
+    auto parsed = nlohmann::json::parse(raw ? raw : "", nullptr, false);
+    if (parsed.is_object() && parsed.contains("focused") && parsed["focused"].is_boolean() &&
+        parsed.contains("windows") && parsed["windows"].is_array() &&
+        std::all_of(parsed["windows"].begin(), parsed["windows"].end(), [](const auto &window) { return window.is_string(); })) {
+      out = std::move(parsed);
+      return true;
+    }
+    return false;
+  }
+
+  // Every focus attempt is a short-lived script on KWin, or a bounded D-Bus
+  // call to the optional GNOME Shell helper extension (dev.vibepollo.GnomeFocus).
+  // Even abrupt worker teardown cannot leave a compositor timer stealing focus.
+  class compositor_focus {
   public:
-    explicit kwin_focus(int timeout_ms = 1000): timeout_ms_(timeout_ms) {
+    explicit compositor_focus(int timeout_ms = 1000): timeout_ms_(timeout_ms) {
       bus_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
       if (!bus_) {
         return;
@@ -41,7 +53,7 @@ namespace {
       registration_ = g_dbus_connection_register_object(bus_, "/Focus", schema_->interfaces[0], &callbacks, this, nullptr, nullptr);
     }
 
-    ~kwin_focus() {
+    ~compositor_focus() {
       if (registration_) {
         g_dbus_connection_unregister_object(bus_, registration_);
       }
@@ -54,7 +66,98 @@ namespace {
     }
 
     nlohmann::json apply(const std::vector<std::uint64_t> &pids, const std::vector<std::string> &activate = {}) {
-      if (!registration_ || pids.empty() || cancelled) {
+      if (!bus_ || pids.empty() || cancelled) {
+        return {};
+      }
+      if (has_owner("org.kde.KWin")) {
+        return apply_kwin(pids, activate);
+      }
+      if (has_owner("dev.vibepollo.GnomeFocus")) {
+        return apply_gnome(pids, activate);
+      }
+      return {};
+    }
+
+  private:
+    bool has_owner(const char *name) {
+      auto *reply = g_dbus_connection_call_sync(
+        bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+        g_variant_new("(s)", name), G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE, std::min(200, timeout_ms_), nullptr, nullptr
+      );
+      if (!reply) {
+        return false;
+      }
+      gboolean owned = FALSE;
+      g_variant_get(reply, "(b)", &owned);
+      g_variant_unref(reply);
+      return owned != FALSE;
+    }
+
+    std::string get_owner(const char *name) {
+      auto *reply = g_dbus_connection_call_sync(
+        bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+        g_variant_new("(s)", name), G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE, std::min(200, timeout_ms_), nullptr, nullptr
+      );
+      if (!reply) {
+        return {};
+      }
+      const char *owner = nullptr;
+      g_variant_get(reply, "(&s)", &owner);
+      std::string out = owner ? owner : "";
+      g_variant_unref(reply);
+      return out;
+    }
+
+    nlohmann::json apply_gnome(const std::vector<std::uint64_t> &pids, const std::vector<std::string> &activate) {
+      const auto owner = get_owner("dev.vibepollo.GnomeFocus");
+      if (owner.empty()) {
+        return {};
+      }
+      GVariantBuilder pid_builder;
+      g_variant_builder_init(&pid_builder, G_VARIANT_TYPE("au"));
+      for (const auto pid : pids) {
+        if (pid > 0 && pid <= UINT32_MAX) {
+          g_variant_builder_add(&pid_builder, "u", static_cast<guint32>(pid));
+        }
+      }
+      GVariant *args = nullptr;
+      const char *method = nullptr;
+      if (activate.empty()) {
+        method = "Query";
+        args = g_variant_new("(@au)", g_variant_builder_end(&pid_builder));
+      } else {
+        GVariantBuilder id_builder;
+        g_variant_builder_init(&id_builder, G_VARIANT_TYPE("as"));
+        for (const auto &identity : activate) {
+          g_variant_builder_add(&id_builder, "s", identity.c_str());
+        }
+        method = "Activate";
+        args = g_variant_new("(@au@as)", g_variant_builder_end(&pid_builder), g_variant_builder_end(&id_builder));
+      }
+      GError *error = nullptr;
+      auto *reply = g_dbus_connection_call_sync(
+        bus_, owner.c_str(), "/dev/vibepollo/GnomeFocus", "dev.vibepollo.GnomeFocus", method,
+        args, G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, timeout_ms_, nullptr, &error
+      );
+      if (error) {
+        std::cerr << "Managed focus (GNOME): " << error->message << '\n';
+        g_error_free(error);
+      }
+      if (!reply) {
+        return {};
+      }
+      const char *raw = nullptr;
+      g_variant_get(reply, "(&s)", &raw);
+      nlohmann::json parsed;
+      const bool ok = parse_focus_json(raw, parsed);
+      g_variant_unref(reply);
+      return ok ? parsed : nlohmann::json {};
+    }
+
+    nlohmann::json apply_kwin(const std::vector<std::uint64_t> &pids, const std::vector<std::string> &activate) {
+      if (!registration_) {
         return {};
       }
       const char *runtime = std::getenv("XDG_RUNTIME_DIR");
@@ -72,7 +175,7 @@ namespace {
       close(fd);
       received_ = false;
       result_ = {};
-      GVariant *loaded = written ? call("/Scripting", "org.kde.kwin.Scripting", "loadScript", g_variant_new("(ss)", path.c_str(), name.c_str())) : nullptr;
+      GVariant *loaded = written ? call_kwin("/Scripting", "org.kde.kwin.Scripting", "loadScript", g_variant_new("(ss)", path.c_str(), name.c_str())) : nullptr;
       int id = -1;
       if (loaded) {
         g_variant_get(loaded, "(i)", &id);
@@ -80,7 +183,7 @@ namespace {
       }
       if (id >= 0) {
         const auto object = "/Scripting/Script" + std::to_string(id);
-        if (auto *reply = call(object.c_str(), "org.kde.kwin.Script", "run", nullptr)) {
+        if (auto *reply = call_kwin(object.c_str(), "org.kde.kwin.Script", "run", nullptr)) {
           g_variant_unref(reply);
           const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(500,timeout_ms_));
           while (!received_ && !cancelled && std::chrono::steady_clock::now() < deadline) {
@@ -88,7 +191,7 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
           }
         }
-        if (auto *reply = call("/Scripting", "org.kde.kwin.Scripting", "unloadScript", g_variant_new("(s)", name.c_str()))) {
+        if (auto *reply = call_kwin("/Scripting", "org.kde.kwin.Scripting", "unloadScript", g_variant_new("(s)", name.c_str()))) {
           g_variant_unref(reply);
         }
       }
@@ -96,22 +199,19 @@ namespace {
       return received_ ? result_ : nlohmann::json {};
     }
 
-  private:
     static void on_result(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *args, GDBusMethodInvocation *invocation, gpointer data) {
-      auto &self = *static_cast<kwin_focus *>(data);
+      auto &self = *static_cast<compositor_focus *>(data);
       const char *result = nullptr;
       g_variant_get(args, "(&s)", &result);
-      auto parsed = nlohmann::json::parse(result ? result : "", nullptr, false);
-      if (parsed.is_object() && parsed.contains("focused") && parsed["focused"].is_boolean() &&
-          parsed.contains("windows") && parsed["windows"].is_array() &&
-          std::all_of(parsed["windows"].begin(), parsed["windows"].end(), [](const auto &window) { return window.is_string(); })) {
+      nlohmann::json parsed;
+      if (parse_focus_json(result, parsed)) {
         self.result_ = std::move(parsed);
         self.received_ = true;
       }
       g_dbus_method_invocation_return_value(invocation, nullptr);
     }
 
-    GVariant *call(const char *object, const char *interface, const char *method, GVariant *args) {
+    GVariant *call_kwin(const char *object, const char *interface, const char *method, GVariant *args) {
       GError *error = nullptr;
       auto *reply = g_dbus_connection_call_sync(bus_, "org.kde.KWin", object, interface, method, args, nullptr, G_DBUS_CALL_FLAGS_NONE, timeout_ms_, nullptr, &error);
       if (error) {
@@ -146,7 +246,7 @@ int main(int argc, char **argv) {
     // This is a read-only query in the selected desktop identity. The dummy
     // candidate cannot activate anything: the script gets no activation list.
     const std::string provider=argv[2], identity=argv[3];
-    kwin_focus focus(250);
+    compositor_focus focus(250);
     const auto observed=focus.apply({1});
     const auto pid=observed.is_object()?observed.value("foreground_pid",std::uint64_t{0}):0;
     bool matches=false;
@@ -216,7 +316,7 @@ int main(int argc, char **argv) {
     std::cerr << "Managed focus: no installed catalog target for " << provider << ':' << id << '\n';
     return 1;
   }
-  kwin_focus focus;
+  compositor_focus focus;
   while (!cancelled && budget.active(managed_app_focus::budget::clock::now())) {
     std::vector<std::uint64_t> pids;
     if (auto snapshot = platf::steam::lifecycle::snapshot_processes()) {
