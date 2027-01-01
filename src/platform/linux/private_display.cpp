@@ -1034,14 +1034,7 @@ namespace platf::linux_private_display {
       };
 
       if (width > 0 && height > 0) {
-        if (const auto per_res = lookup(scale_resolution_key(identity, width, height))) {
-          return per_res;
-        }
-        // Avoid inheriting a high-resolution scale (e.g. 2560x1600 -> 133%/150%)
-        // onto a 1080p/1200p session when no scale has been saved for it yet.
-        if (std::min(width, height) <= 1200) {
-          return 1.0;
-        }
+        return lookup(scale_resolution_key(identity, width, height));
       }
       return lookup(identity);
     }
@@ -2047,17 +2040,16 @@ namespace platf::linux_private_display {
     };
 
     const auto [mode_width, mode_height] = mode_size(*target_before, mode_id);
-    {
-      const auto before_size = target_before->value("size", json::object());
-      const bool resolution_changed =
-        static_cast<std::uint32_t>(std::max(0, before_size.value("width", 0))) != mode_width ||
-        static_cast<std::uint32_t>(std::max(0, before_size.value("height", 0))) != mode_height;
-      if (config::video.dd.virtual_display_scale_percent == 0 &&
-          (newly_connected || !enabled(*target_before) || resolution_changed)) {
-        std::lock_guard lock {manager.mutex};
-        saved_scale = retained_scale(manager, identity, mode_width, mode_height);
-      }
+    const auto before_size = target_before->value("size", json::object());
+    const bool resolution_changed =
+      static_cast<std::uint32_t>(std::max(0, before_size.value("width", 0))) != mode_width ||
+      static_cast<std::uint32_t>(std::max(0, before_size.value("height", 0))) != mode_height;
+    if (config::video.dd.virtual_display_scale_percent == 0 &&
+        (newly_connected || !enabled(*target_before) || resolution_changed)) {
+      std::lock_guard lock {manager.mutex};
+      saved_scale = retained_scale(manager, identity, mode_width, mode_height);
     }
+    const double current_scale_for_mode = resolution_changed ? 1.0 : target_before->value("scale", 1.0);
     const double target_scale = snap_scale_for_mode(
       *target_before,
       mode_id,
@@ -2065,7 +2057,7 @@ namespace platf::linux_private_display {
         config::video.dd.virtual_display_scale_percent,
         mode_width,
         mode_height,
-        target_before->value("scale", 1.0),
+        current_scale_for_mode,
         saved_scale
       )
     );
@@ -2520,11 +2512,13 @@ namespace platf::linux_private_display {
               (manager.newly_connected_reservations.contains(entry.identity) || !enabled(*output) || resolution_changed) ?
             retained_scale(manager, entry.identity, target_w, target_h) :
             std::nullopt;
+        const double current_scale_for_mode =
+          (!output || resolution_changed) ? 1.0 : output->value("scale", 1.0);
         const double requested_scale = virtual_display_scale::effective_factor(
           config::video.dd.virtual_display_scale_percent,
           target_w,
           target_h,
-          output ? output->value("scale", 1.0) : 1.0,
+          current_scale_for_mode,
           saved_scale
         );
         entry.scale = output ? snap_scale_for_mode(*output, entry.mode_id, requested_scale) : requested_scale;
