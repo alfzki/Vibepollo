@@ -37,7 +37,8 @@ HOST = 'vibepollo.service'
 CONTROLLER = 'vibepollo-session-controller.service'
 SOCKET = 'vibepollo-session-exec.socket'
 HELPERS = (
-    'app-supervisor', 'app-focus', 'display-power', 'display-observer', 'global-limiter.py', 'host',
+    'app-supervisor', 'app-focus', 'display-power', 'display-observer', 'gnome-display',
+    'gnome-observer', 'global-limiter.py', 'host',
     'package-preflight',
     'kwin-session-environment', 'machine-host', 'profile-import', 'provider-scan',
     'session-broker', 'session-controller', 'session-exec', 'steam-launch', 'touch-map',
@@ -49,15 +50,17 @@ FIXED = {
     'usr/bin/vibepollo', 'usr/bin/vibepollo-mangohud',
     'usr/libexec/vibeshine/vibepollo-package-preflight',
     'usr/lib/libvibeshine-kwin-gpu.so',
-    'usr/lib/modules-load.d/60-sunshine.conf',
+    'usr/lib/modules-load.d/60-vibepollo.conf',
     'usr/lib/modules-load.d/70-vibeshine-ds5.conf',
-    'usr/lib/udev/rules.d/60-sunshine.rules',
+    'usr/lib/udev/rules.d/60-vibepollo.rules',
     'usr/lib/udev/rules.d/70-vibepollo-uinput.rules',
     'usr/lib/sysusers.d/vibepollo.conf', 'usr/lib/sysusers.d/vibeshine-vkms.conf',
     'usr/lib/firewalld/services/vibepollo.xml', 'etc/ufw/applications.d/vibepollo',
     'usr/share/pipewire/pipewire.conf.d/50-vibepollo-audio.conf',
     'usr/share/metainfo/io.github.Nonary.vibepollo.metainfo.xml',
     'usr/share/vibepollo/arch-package-hooks',
+    'usr/share/gnome-shell/extensions/vibepollo-focus@nonary.github.io/metadata.json',
+    'usr/share/gnome-shell/extensions/vibepollo-focus@nonary.github.io/extension.js',
     'usr/share/libalpm/hooks/00-vibepollo-quiesce.hook',
 }
 FIXED.update(f'usr/libexec/vibeshine/vibepollo-{name}' for name in HELPERS)

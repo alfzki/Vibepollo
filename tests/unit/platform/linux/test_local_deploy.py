@@ -120,6 +120,25 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn('usr/libexec/vibeshine/vibepollo-display-observer', members)
         self.assertIn('usr/libexec/vibeshine/vibepollo-touch-map', members)
 
+    def test_gnome_native_payload_matches_new_names(self):
+        paths = (
+            'usr/libexec/vibeshine/vibepollo-gnome-display',
+            'usr/libexec/vibeshine/vibepollo-gnome-observer',
+            'usr/lib/udev/rules.d/60-vibepollo.rules',
+            'usr/lib/modules-load.d/60-vibepollo.conf',
+            'usr/share/gnome-shell/extensions/vibepollo-focus@nonary.github.io/metadata.json',
+            'usr/share/gnome-shell/extensions/vibepollo-focus@nonary.github.io/extension.js',
+        )
+        with package() as archive:
+            self.assertTrue(set(paths) <= deploy.inspect_archive(archive, VERSION).keys())
+        for path in paths:
+            with self.subTest(path=path), package(omit=[path]) as archive:
+                with self.assertRaisesRegex(deploy.DeployError, 'Missing artifacts'):
+                    deploy.inspect_archive(archive, VERSION)
+            self.assertFalse(deploy.allowed(path + '.unexpected'))
+        self.assertFalse(deploy.allowed('usr/lib/udev/rules.d/60-sunshine.rules'))
+        self.assertFalse(deploy.allowed('usr/lib/modules-load.d/60-sunshine.conf'))
+
     def test_missing_recovery_helper_fails_preflight(self):
         with package(omit=['usr/libexec/vibeshine/vibepollo-display-power']) as archive:
             with self.assertRaises(deploy.DeployError):

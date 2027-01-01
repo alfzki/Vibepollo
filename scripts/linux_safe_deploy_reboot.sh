@@ -233,9 +233,9 @@ stage_user_prefix="$stage_dir$expected_home/.local"
 [[ -x "$stage_user_prefix/bin/vibepollo" ]] || die "staged Vibepollo executable is missing"
 
 required_system_files=(
-  "$stage_dir/usr/lib/udev/rules.d/60-sunshine.rules"
+  "$stage_dir/usr/lib/udev/rules.d/60-vibepollo.rules"
   "$stage_dir/usr/lib/systemd/user/app-io.github.Nonary.vibepollo.service"
-  "$stage_dir/usr/lib/modules-load.d/60-sunshine.conf"
+  "$stage_dir/usr/lib/modules-load.d/60-vibepollo.conf"
   "$stage_dir/usr/libexec/vibeshine/vibeshine-drm-install"
   "$stage_dir/usr/libexec/vibeshine/vibeshine-vkms"
   "$stage_dir/usr/libexec/vibeshine/vibeshine-vkms-quiesce"
@@ -381,14 +381,14 @@ cp -a --remove-destination "$stage_user_prefix/." "$expected_home/.local/"
 
 log "installing root-owned system integration"
 sudo install -Dm644 \
-  "$stage_dir/usr/lib/udev/rules.d/60-sunshine.rules" \
-  /usr/lib/udev/rules.d/60-sunshine.rules
+  "$stage_dir/usr/lib/udev/rules.d/60-vibepollo.rules" \
+  /usr/lib/udev/rules.d/60-vibepollo.rules
 sudo install -Dm644 \
   "$stage_dir/usr/lib/systemd/user/app-io.github.Nonary.vibepollo.service" \
   /usr/lib/systemd/user/app-io.github.Nonary.vibepollo.service
 sudo install -Dm644 \
-  "$stage_dir/usr/lib/modules-load.d/60-sunshine.conf" \
-  /usr/lib/modules-load.d/60-sunshine.conf
+  "$stage_dir/usr/lib/modules-load.d/60-vibepollo.conf" \
+  /usr/lib/modules-load.d/60-vibepollo.conf
 drm_source_name=${drm_source_dirs[0]##*/}
 drm_source_target="/usr/src/$drm_source_name"
 sudo install -d -m 0755 "$drm_source_target"

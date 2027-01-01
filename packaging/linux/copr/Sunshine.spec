@@ -8353,7 +8353,10 @@ fi
 %files
 # Executables
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-display-power
+%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-gnome-display
+%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-gnome-observer
 %{_bindir}/vibepollo
+%{_bindir}/vibepollo-%{build_semver}
 %{_bindir}/vibepollo-mangohud
 %{_bindir}/vibepollo-tray
 %{_sysconfdir}/xdg/autostart/vibepollo-tray.desktop
@@ -8403,7 +8406,7 @@ fi
 %{_unitdir}/vibepollo.service
 
 # Udev rules
-%{_udevrulesdir}/*-sunshine.rules
+%{_udevrulesdir}/60-vibepollo.rules
 %{_udevrulesdir}/70-vibepollo-uinput.rules
 
 # Native firewall profiles and PipeWire capture defaults
@@ -8412,7 +8415,7 @@ fi
 %{_datadir}/pipewire/pipewire.conf.d/50-vibepollo-audio.conf
 
 # Modules-load configuration
-%{_modulesloaddir}/*-sunshine.conf
+%{_modulesloaddir}/60-vibepollo.conf
 %{_modulesloaddir}/70-vibeshine-ds5.conf
 
 # Desktop entries
@@ -8424,6 +8427,9 @@ fi
 
 # Metainfo
 %{_datadir}/metainfo/*.metainfo.xml
+
+# GNOME Shell extension (installed but enabled only by the session user)
+%{_datadir}/gnome-shell/extensions/vibepollo-focus@nonary.github.io/
 
 # Assets
 %{_datadir}/vibepollo/**
