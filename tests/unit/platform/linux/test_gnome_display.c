@@ -124,6 +124,7 @@ int main(void) {
   fclose(mem);
   assert(strstr(json_buf, "\"name\":\"eDP-1\"") != NULL);
   assert(strstr(json_buf, "\"currentModeId\":\"2560x1600_165019_vrr\"") != NULL);
+  assert(strstr(json_buf, "\"supportedScales\":[1,1.25,1.5]") != NULL);
   assert(strstr(json_buf, "\"hdr\":false") != NULL);
   assert(strstr(json_buf, "\"name\":\"Virtual-1\"") != NULL);
   assert(strstr(json_buf, "\"maxSize\":{\"width\":65536,\"height\":65536}") != NULL);
@@ -213,6 +214,28 @@ int main(void) {
   assert(gnome_apply_argument(state, "output.Virtual-1.position.2048,500"));
   assert(gnome_finalize_apply_state(state));
   assert(state->monitors[1].x == 0 && state->monitors[1].y == 0);
+  free(state);
+
+  // 11. Left placement with centered vertical alignment is preserved across gap packing.
+  state = make_fixture_state();
+  assert(gnome_apply_argument(state, "output.Virtual-1.enable"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.position.0,100"));
+  assert(gnome_apply_argument(state, "output.eDP-1.position.2560,0"));
+  assert(gnome_apply_argument(state, "output.eDP-1.priority.1"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.priority.2"));
+  assert(gnome_finalize_apply_state(state));
+  assert(state->monitors[1].x == 0 && state->monitors[1].y == 100);
+  assert(state->monitors[0].x == 1920 && state->monitors[0].y == 0);
+  free(state);
+
+  // 12. Above placement is packed vertically edge-to-edge instead of forced horizontal.
+  state = make_fixture_state();
+  assert(gnome_apply_argument(state, "output.Virtual-1.enable"));
+  assert(gnome_apply_argument(state, "output.Virtual-1.position.0,0"));
+  assert(gnome_apply_argument(state, "output.eDP-1.position.0,1400"));
+  assert(gnome_finalize_apply_state(state));
+  assert(state->monitors[1].x == 0 && state->monitors[1].y == 0);
+  assert(state->monitors[0].x == 0 && state->monitors[0].y == 1080);
   free(state);
 
   puts("PASS: GNOME Mutter DisplayConfig JSON translation, VRR/HDR/scale/rotation delta apply, and validation");

@@ -283,11 +283,20 @@ static bool gnome_write_kscreen_json(FILE *out, const struct gnome_display_state
       gnome_json_write_escaped(out, mode->safe_id);
       fprintf(
         out,
-        ",\"refreshRate\":%.6f,\"size\":{\"width\":%d,\"height\":%d}}",
+        ",\"refreshRate\":%.6f,\"size\":{\"width\":%d,\"height\":%d}",
         mode->refresh_rate,
         mode->width,
         mode->height
       );
+      if (mode->supported_scale_count > 0) {
+        fputs(",\"supportedScales\":[", out);
+        for (size_t s = 0; s < mode->supported_scale_count; ++s) {
+          if (s > 0) fputc(',', out);
+          fprintf(out, "%.6g", mode->supported_scales[s]);
+        }
+        fputc(']', out);
+      }
+      fputc('}', out);
     }
     fputs("]}", out);
   }
@@ -547,8 +556,21 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
   // Mutter strictly rejects overlapping or non-adjacent logical monitors
   // (e.g. when KScreen callers compute positions in physical pixels under
   // fractional scaling or temporarily enable a restored output at (0, 0)
-  // before disabling the virtual display). Pack edge-to-edge when invalid.
+  // before disabling the virtual display). Pack edge-to-edge while preserving
+  // the requested horizontal (left/right) or vertical (above/below) ordering
+  // and perpendicular alignment when invalid.
   if (!gnome_layout_is_mutter_valid(state, enabled_indices, logical_w, logical_h, enabled_count)) {
+    int req_min_x = INT_MAX, req_max_x = INT_MIN;
+    int req_min_y = INT_MAX, req_max_y = INT_MIN;
+    for (size_t k = 0; k < enabled_count; ++k) {
+      const struct gnome_monitor *m = &state->monitors[enabled_indices[k]];
+      if (m->x < req_min_x) req_min_x = m->x;
+      if (m->x > req_max_x) req_max_x = m->x;
+      if (m->y < req_min_y) req_min_y = m->y;
+      if (m->y > req_max_y) req_max_y = m->y;
+    }
+    const bool pack_vertical = (req_max_y - req_min_y) > (req_max_x - req_min_x);
+
     size_t order[VIBEPOLLO_GNOME_MAX_MONITORS] = {0};
     for (size_t k = 0; k < enabled_count; ++k) order[k] = k;
     for (size_t a = 0; a < enabled_count; ++a) {
@@ -556,10 +578,17 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
         const struct gnome_monitor *ma = &state->monitors[enabled_indices[order[a]]];
         const struct gnome_monitor *mb = &state->monitors[enabled_indices[order[b]]];
         bool swap = false;
-        if (mb->x != ma->x) swap = mb->x < ma->x;
-        else if (mb->y != ma->y) swap = mb->y < ma->y;
-        else if (mb->primary != ma->primary) swap = mb->primary;
-        else swap = enabled_indices[order[b]] < enabled_indices[order[a]];
+        if (pack_vertical) {
+          if (mb->y != ma->y) swap = mb->y < ma->y;
+          else if (mb->x != ma->x) swap = mb->x < ma->x;
+          else if (mb->primary != ma->primary) swap = mb->primary;
+          else swap = enabled_indices[order[b]] < enabled_indices[order[a]];
+        } else {
+          if (mb->x != ma->x) swap = mb->x < ma->x;
+          else if (mb->y != ma->y) swap = mb->y < ma->y;
+          else if (mb->primary != ma->primary) swap = mb->primary;
+          else swap = enabled_indices[order[b]] < enabled_indices[order[a]];
+        }
         if (swap) {
           const size_t tmp = order[a];
           order[a] = order[b];
@@ -567,13 +596,49 @@ static bool gnome_finalize_apply_state(struct gnome_display_state *state) {
         }
       }
     }
-    int cursor_x = 0;
-    for (size_t k = 0; k < enabled_count; ++k) {
-      const size_t slot = order[k];
-      struct gnome_monitor *m = &state->monitors[enabled_indices[slot]];
-      m->x = cursor_x;
-      m->y = 0;
-      cursor_x += logical_w[slot];
+
+    if (pack_vertical) {
+      int cursor_y = 0;
+      int packed_min_x = INT_MAX;
+      for (size_t k = 0; k < enabled_count; ++k) {
+        const size_t slot = order[k];
+        struct gnome_monitor *m = &state->monitors[enabled_indices[slot]];
+        m->y = cursor_y;
+        if (k > 0) {
+          const size_t prev_slot = order[k - 1];
+          const struct gnome_monitor *prev = &state->monitors[enabled_indices[prev_slot]];
+          const int min_touch_x = prev->x - logical_w[slot] + 1;
+          const int max_touch_x = prev->x + logical_w[prev_slot] - 1;
+          if (m->x < min_touch_x) m->x = min_touch_x;
+          if (m->x > max_touch_x) m->x = max_touch_x;
+        }
+        if (m->x < packed_min_x) packed_min_x = m->x;
+        cursor_y += logical_h[slot];
+      }
+      for (size_t k = 0; k < enabled_count; ++k) {
+        state->monitors[enabled_indices[k]].x -= packed_min_x;
+      }
+    } else {
+      int cursor_x = 0;
+      int packed_min_y = INT_MAX;
+      for (size_t k = 0; k < enabled_count; ++k) {
+        const size_t slot = order[k];
+        struct gnome_monitor *m = &state->monitors[enabled_indices[slot]];
+        m->x = cursor_x;
+        if (k > 0) {
+          const size_t prev_slot = order[k - 1];
+          const struct gnome_monitor *prev = &state->monitors[enabled_indices[prev_slot]];
+          const int min_touch_y = prev->y - logical_h[slot] + 1;
+          const int max_touch_y = prev->y + logical_h[prev_slot] - 1;
+          if (m->y < min_touch_y) m->y = min_touch_y;
+          if (m->y > max_touch_y) m->y = max_touch_y;
+        }
+        if (m->y < packed_min_y) packed_min_y = m->y;
+        cursor_x += logical_w[slot];
+      }
+      for (size_t k = 0; k < enabled_count; ++k) {
+        state->monitors[enabled_indices[k]].y -= packed_min_y;
+      }
     }
   }
 

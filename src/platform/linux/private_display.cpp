@@ -26,6 +26,7 @@
 #include "private_display_snapshot_policy.h"
 #include "src/config.h"
 #include "src/display_device.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/nvhttp.h"
 #include "src/platform/common.h"
@@ -649,6 +650,101 @@ namespace platf::linux_private_display {
       return 0.0;
     }
 
+    std::string effective_vrr_mode_id(const json &output, const std::string &mode_id) {
+      if (mode_id.empty()) {
+        return mode_id;
+      }
+      const auto vrr_id = mode_id + "_vrr";
+      for (const auto &mode : output.value("modes", json::array())) {
+        if (mode.value("id", std::string {}) == vrr_id) {
+          return vrr_id;
+        }
+      }
+      return mode_id;
+    }
+
+    bool mode_id_matches(
+      const std::string &observed_mode_id,
+      const std::string &requested_mode_id,
+      const bool vrr_requested = true
+    ) {
+      if (observed_mode_id == requested_mode_id) {
+        return true;
+      }
+      return vrr_requested && observed_mode_id == requested_mode_id + "_vrr";
+    }
+
+    double snap_scale_for_mode(
+      const json &output,
+      const std::string &mode_id,
+      const double requested_scale
+    ) {
+      const double fallback =
+        std::isfinite(requested_scale) && requested_scale >= 0.25 && requested_scale <= 5.0 ? requested_scale : 1.0;
+      const auto modes = output.find("modes");
+      if (modes == output.end() || !modes->is_array()) {
+        return fallback;
+      }
+      const json *matched_mode = nullptr;
+      for (const auto &mode : *modes) {
+        const auto id = mode.value("id", std::string {});
+        if (id == mode_id) {
+          matched_mode = &mode;
+          break;
+        }
+        if (!matched_mode && id == mode_id + "_vrr") {
+          matched_mode = &mode;
+        }
+      }
+      if (!matched_mode) {
+        return fallback;
+      }
+      const auto scales = matched_mode->find("supportedScales");
+      if (scales == matched_mode->end() || !scales->is_array() || scales->empty()) {
+        return fallback;
+      }
+      double best = fallback;
+      double best_diff = std::numeric_limits<double>::max();
+      for (const auto &candidate_value : *scales) {
+        if (!candidate_value.is_number()) {
+          continue;
+        }
+        const double candidate = candidate_value.get<double>();
+        if (!std::isfinite(candidate) || candidate < 0.25 || candidate > 5.0) {
+          continue;
+        }
+        const double diff = std::abs(candidate - fallback);
+        if (diff < best_diff) {
+          best = candidate;
+          best_diff = diff;
+        }
+      }
+      return best;
+    }
+
+    void append_saved_physical_mode_arguments(
+      std::vector<std::string> &arguments,
+      const std::optional<json> &snapshot,
+      const json *present,
+      const std::string &name,
+      const std::string &prefix
+    ) {
+      if (!snapshot || !present) {
+        return;
+      }
+      const auto *saved = find_output(*snapshot, name);
+      if (!saved || !connected(*saved) || !enabled(*saved)) {
+        return;
+      }
+      if (const auto saved_mode = restore_policy::select_restore_mode(*saved, present)) {
+        arguments.push_back(prefix + "mode." + *saved_mode);
+      }
+      const double saved_scale = saved->value("scale", 0.0);
+      if (std::isfinite(saved_scale) && saved_scale >= 0.25 && saved_scale <= 5.0) {
+        arguments.push_back(prefix + "scale." + std::to_string(saved_scale));
+      }
+    }
+
     std::string best_mode_id(
       const json &output,
       const std::optional<display_device::Resolution> &resolution,
@@ -906,15 +1002,48 @@ namespace platf::linux_private_display {
       return "client:" + client_uuid;
     }
 
-    std::optional<double> retained_scale(state_t &manager, const std::string &identity) {
-      if (const auto saved = manager.retained_scales.find(identity); saved != manager.retained_scales.end()) {
-        return saved->second;
+    std::string scale_resolution_key(
+      const std::string &identity,
+      const std::uint32_t width,
+      const std::uint32_t height
+    ) {
+      if (identity.empty() || width == 0 || height == 0) {
+        return identity;
       }
-      const auto saved = statefile::load_virtual_display_scale(identity);
-      if (saved) {
-        manager.retained_scales.emplace(identity, *saved);
+      return identity + "@" + std::to_string(width) + "x" + std::to_string(height);
+    }
+
+    std::optional<double> retained_scale(
+      state_t &manager,
+      const std::string &identity,
+      const std::uint32_t width = 0,
+      const std::uint32_t height = 0
+    ) {
+      const auto lookup = [&](const std::string &key) -> std::optional<double> {
+        if (key.empty()) {
+          return std::nullopt;
+        }
+        if (const auto saved = manager.retained_scales.find(key); saved != manager.retained_scales.end()) {
+          return saved->second;
+        }
+        const auto saved = statefile::load_virtual_display_scale(key);
+        if (saved) {
+          manager.retained_scales.emplace(key, *saved);
+        }
+        return saved;
+      };
+
+      if (width > 0 && height > 0) {
+        if (const auto per_res = lookup(scale_resolution_key(identity, width, height))) {
+          return per_res;
+        }
+        // Avoid inheriting a high-resolution scale (e.g. 2560x1600 -> 133%/150%)
+        // onto a 1080p/1200p session when no scale has been saved for it yet.
+        if (std::min(width, height) <= 1200) {
+          return 1.0;
+        }
       }
-      return saved;
+      return lookup(identity);
     }
 
     void remember_scale(state_t &manager, const std::string &identity, const json *output) {
@@ -925,14 +1054,185 @@ namespace platf::linux_private_display {
       if (!std::isfinite(scale) || scale < 0.25 || scale > 5.0) {
         return;
       }
-      manager.retained_scales.insert_or_assign(identity, scale);
-      statefile::save_virtual_display_scale(identity, scale);
+      const auto size = output->value("size", json::object());
+      const auto width = static_cast<std::uint32_t>(std::max(0, size.value("width", 0)));
+      const auto height = static_cast<std::uint32_t>(std::max(0, size.value("height", 0)));
+      const auto key = scale_resolution_key(identity, width, height);
+      manager.retained_scales.insert_or_assign(key, scale);
+      statefile::save_virtual_display_scale(key, scale);
+      if (width == 0 || height == 0) {
+        manager.retained_scales.insert_or_assign(identity, scale);
+        statefile::save_virtual_display_scale(identity, scale);
+      }
+    }
+
+    struct observed_placement_t {
+      std::string client_uuid;
+      std::string anchor_id;
+      std::string edge;
+      std::string alignment;
+      bool primary {false};
+    };
+
+    std::vector<observed_placement_t> collect_observed_remote_placements(
+      const state_t &manager,
+      const json &configuration
+    ) {
+      std::vector<observed_placement_t> observed;
+      const auto outputs = configuration.find("outputs");
+      if (outputs == configuration.end() || !outputs->is_array()) {
+        return observed;
+      }
+      const auto private_names = private_output_set();
+      const json *anchor = nullptr;
+      int best_anchor_priority = std::numeric_limits<int>::max();
+      for (const auto &output : *outputs) {
+        const auto name = output.value("name", std::string {});
+        if (name.empty() || private_names.contains(name) || !connected(output) || !enabled(output)) {
+          continue;
+        }
+        const int prio = output.value("priority", 0);
+        const int effective_prio = prio > 0 ? prio : std::numeric_limits<int>::max() - 1;
+        if (!anchor || effective_prio < best_anchor_priority) {
+          anchor = &output;
+          best_anchor_priority = effective_prio;
+        }
+      }
+      if (!anchor) {
+        return observed;
+      }
+
+      const auto anchor_id = anchor->value("name", std::string {});
+      const auto anchor_pos = anchor->value("pos", json::object());
+      const int ax = anchor_pos.value("x", 0);
+      const int ay = anchor_pos.value("y", 0);
+      const auto [aw, ah] = logical_size(*anchor);
+      if (aw <= 0 || ah <= 0) {
+        return observed;
+      }
+
+      for (const auto &[identity, output_name] : manager.reservations) {
+        if (manager.newly_connected_reservations.contains(identity)) {
+          continue;
+        }
+        constexpr std::string_view client_prefix {"client:"};
+        if (!identity.starts_with(client_prefix) || identity.size() <= client_prefix.size()) {
+          continue;
+        }
+        const auto *output = find_output(configuration, output_name);
+        if (!output || !connected(*output) || !enabled(*output)) {
+          continue;
+        }
+        const auto pos = output->value("pos", json::object());
+        const int vx = pos.value("x", 0);
+        const int vy = pos.value("y", 0);
+        const auto [vw, vh] = logical_size(*output);
+        if (vw <= 0 || vh <= 0) {
+          continue;
+        }
+
+        std::string edge;
+        if (vx + vw <= ax + 4) {
+          edge = "left";
+        } else if (vx >= ax + aw - 4) {
+          edge = "right";
+        } else if (vy + vh <= ay + 4) {
+          edge = "above";
+        } else if (vy >= ay + ah - 4) {
+          edge = "below";
+        } else {
+          const int dx = (vx + vw / 2) - (ax + aw / 2);
+          const int dy = (vy + vh / 2) - (ay + ah / 2);
+          if (std::abs(dx) >= std::abs(dy)) {
+            edge = dx < 0 ? "left" : "right";
+          } else {
+            edge = dy < 0 ? "above" : "below";
+          }
+        }
+
+        std::string alignment = "center";
+        if (edge == "left" || edge == "right") {
+          const int start_dist = std::abs(vy - ay);
+          const int center_dist = std::abs((vy + vh / 2) - (ay + ah / 2));
+          const int end_dist = std::abs((vy + vh) - (ay + ah));
+          if (start_dist <= center_dist && start_dist <= end_dist) {
+            alignment = "start";
+          } else if (end_dist < center_dist && end_dist < start_dist) {
+            alignment = "end";
+          }
+        } else {
+          const int start_dist = std::abs(vx - ax);
+          const int center_dist = std::abs((vx + vw / 2) - (ax + aw / 2));
+          const int end_dist = std::abs((vx + vw) - (ax + aw));
+          if (start_dist <= center_dist && start_dist <= end_dist) {
+            alignment = "start";
+          } else if (end_dist < center_dist && end_dist < start_dist) {
+            alignment = "end";
+          }
+        }
+
+        observed.push_back(observed_placement_t {
+          .client_uuid = identity.substr(client_prefix.size()),
+          .anchor_id = anchor_id,
+          .edge = std::move(edge),
+          .alignment = std::move(alignment),
+          .primary = output->value("priority", 0) == 1,
+        });
+      }
+      return observed;
+    }
+
+    void persist_observed_remote_placements_async(std::vector<observed_placement_t> observed) {
+      if (observed.empty()) {
+        return;
+      }
+      task_pool.push([observed = std::move(observed)]() {
+        auto layout = nvhttp::get_remote_display_layout();
+        if (!layout.is_object() || !layout.contains("placements") || !layout["placements"].is_object()) {
+          layout = {
+            {"version", remote_display_topology::layout_version},
+            {"placements", json::object()},
+          };
+        }
+        bool changed = false;
+        for (const auto &entry : observed) {
+          json placement {
+            {"anchor_kind", "physical"},
+            {"anchor_id", entry.anchor_id},
+            {"edge", entry.edge},
+            {"alignment", entry.alignment},
+            {"gap_px", 0},
+            {"primary", entry.primary},
+          };
+          const auto existing = layout["placements"].find(entry.client_uuid);
+          if (existing == layout["placements"].end() || *existing != placement) {
+            layout["placements"][entry.client_uuid] = std::move(placement);
+            changed = true;
+          }
+        }
+        if (!changed) {
+          return;
+        }
+        std::string error;
+        if (nvhttp::set_remote_display_layout(layout, error)) {
+          for (const auto &entry : observed) {
+            BOOST_LOG(info) << "Linux Remote Monitor: remembered display placement for client '"
+                            << entry.client_uuid << "' (" << entry.edge << '/' << entry.alignment
+                            << " of " << entry.anchor_id << ").";
+          }
+        } else {
+          BOOST_LOG(debug) << "Linux Remote Monitor: skipped persisting observed placement: " << error;
+        }
+      });
     }
 
     void remember_reserved_scales(state_t &manager, const json &configuration) {
       for (const auto &[identity, output_name] : manager.reservations) {
-        remember_scale(manager, identity, find_output(configuration, output_name));
+        if (!manager.newly_connected_reservations.contains(identity)) {
+          remember_scale(manager, identity, find_output(configuration, output_name));
+        }
       }
+      persist_observed_remote_placements_async(collect_observed_remote_placements(manager, configuration));
     }
 
     std::string snapshot_owner() {
@@ -1633,6 +1933,7 @@ namespace platf::linux_private_display {
     auto &manager = state();
     std::set<std::string> reserved_outputs;
     std::optional<double> saved_scale;
+    std::optional<json> snapshot_copy;
     std::string identity;
     bool newly_connected = false;
     {
@@ -1642,16 +1943,13 @@ namespace platf::linux_private_display {
         log_mode_diagnostic("snapshot_failed");
         return false;
       }
+      snapshot_copy = manager.snapshot;
       for (const auto &[_, output_name] : manager.reservations) {
         reserved_outputs.insert(output_name);
       }
       const auto mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);
       identity = reservation_identity(session, mode == config::video_t::virtual_display_mode_e::shared);
       newly_connected = manager.newly_connected_reservations.contains(identity);
-      if (config::video.dd.virtual_display_scale_percent == 0 &&
-          (newly_connected || !enabled(*target_before))) {
-        saved_scale = retained_scale(manager, identity);
-      }
     }
 
 
@@ -1706,6 +2004,7 @@ namespace platf::linux_private_display {
       }
       mode_id = best_mode_id(*target_before, resolution, refresh);
     }
+    mode_id = effective_vrr_mode_id(*target_before, mode_id);
     diagnostic_mode_id = mode_id;
     if (!mode_id.empty()) {
       const auto [width, height] = mode_size(*target_before, mode_id);
@@ -1748,12 +2047,27 @@ namespace platf::linux_private_display {
     };
 
     const auto [mode_width, mode_height] = mode_size(*target_before, mode_id);
-    const double target_scale = virtual_display_scale::effective_factor(
-      config::video.dd.virtual_display_scale_percent,
-      mode_width,
-      mode_height,
-      target_before->value("scale", 1.0),
-      saved_scale
+    {
+      const auto before_size = target_before->value("size", json::object());
+      const bool resolution_changed =
+        static_cast<std::uint32_t>(std::max(0, before_size.value("width", 0))) != mode_width ||
+        static_cast<std::uint32_t>(std::max(0, before_size.value("height", 0))) != mode_height;
+      if (config::video.dd.virtual_display_scale_percent == 0 &&
+          (newly_connected || !enabled(*target_before) || resolution_changed)) {
+        std::lock_guard lock {manager.mutex};
+        saved_scale = retained_scale(manager, identity, mode_width, mode_height);
+      }
+    }
+    const double target_scale = snap_scale_for_mode(
+      *target_before,
+      mode_id,
+      virtual_display_scale::effective_factor(
+        config::video.dd.virtual_display_scale_percent,
+        mode_width,
+        mode_height,
+        target_before->value("scale", 1.0),
+        saved_scale
+      )
     );
     diagnostic_expected_scale = target_scale;
     arguments.push_back(target_prefix + "scale." + std::to_string(target_scale));
@@ -1788,6 +2102,7 @@ namespace platf::linux_private_display {
       }
       if (enabled(output)) {
         physical_output_lit = true;
+        append_saved_physical_mode_arguments(arguments, snapshot_copy, &output, name, prefix);
         const auto pos = output.value("pos", json::object());
         const auto [width, height] = logical_size(output);
         right_edge = std::max(right_edge, pos.value("x", 0) + width);
@@ -1872,7 +2187,7 @@ namespace platf::linux_private_display {
       const auto *output = find_output(current, session.virtual_display_device_id);
       observe_readback(true, output);
       return output && connected(*output) && enabled(*output) &&
-             output->value("currentModeId", std::string {}) == mode_id &&
+             mode_id_matches(output->value("currentModeId", std::string {}), mode_id) &&
              std::abs(output->value("scale", 1.0) - target_scale) < 0.01;
     };
     // Mode/scale publication is only an ordering barrier for the following
@@ -2064,6 +2379,7 @@ namespace platf::linux_private_display {
     if (!snapshot_configuration_if_needed(manager, *configuration)) {
       return false;
     }
+    remember_reserved_scales(manager, *configuration);
 
     std::vector<desired_output_t> desired;
     std::map<std::string, std::size_t> desired_indexes;
@@ -2138,6 +2454,7 @@ namespace platf::linux_private_display {
           return false;
         }
       }
+      entry.mode_id = effective_vrr_mode_id(*output, entry.mode_id);
     }
 
     for (const auto &entry : desired) {
@@ -2192,18 +2509,25 @@ namespace platf::linux_private_display {
         activate_arguments.push_back(prefix + "mode." + entry.mode_id);
         activate_arguments.push_back(prefix + "vrrpolicy.always");
         const auto *output = find_output(*configuration, entry.name);
+        const auto target_w = static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.width));
+        const auto target_h = static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.height));
+        const auto current_size = output ? output->value("size", json::object()) : json::object();
+        const bool resolution_changed =
+          static_cast<std::uint32_t>(std::max(0, current_size.value("width", 0))) != target_w ||
+          static_cast<std::uint32_t>(std::max(0, current_size.value("height", 0))) != target_h;
         const auto saved_scale =
           config::video.dd.virtual_display_scale_percent == 0 && output &&
-              (manager.newly_connected_reservations.contains(entry.identity) || !enabled(*output)) ?
-            retained_scale(manager, entry.identity) :
+              (manager.newly_connected_reservations.contains(entry.identity) || !enabled(*output) || resolution_changed) ?
+            retained_scale(manager, entry.identity, target_w, target_h) :
             std::nullopt;
-        entry.scale = virtual_display_scale::effective_factor(
+        const double requested_scale = virtual_display_scale::effective_factor(
           config::video.dd.virtual_display_scale_percent,
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.width)),
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.height)),
+          target_w,
+          target_h,
           output ? output->value("scale", 1.0) : 1.0,
           saved_scale
         );
+        entry.scale = output ? snap_scale_for_mode(*output, entry.mode_id, requested_scale) : requested_scale;
         activate_arguments.push_back(prefix + "scale." + std::to_string(entry.scale));
         if (const auto *output = find_output(*configuration, entry.name); output_hdr_capable(output, entry.name)) {
           if (linux_hdr::requires_hdr_rearm(
@@ -2222,6 +2546,10 @@ namespace platf::linux_private_display {
                            << " does not advertise HDR10 capability.";
           return false;
         }
+      } else {
+        append_saved_physical_mode_arguments(
+          activate_arguments, manager.snapshot, find_output(*configuration, entry.name), entry.name, prefix
+        );
       }
       activate_arguments.push_back(prefix + "position." + std::to_string(entry.node.x - min_x) + "," + std::to_string(entry.node.y - min_y));
       activate_arguments.push_back(prefix + "priority." + std::to_string(i == primary_index ? 1 : next_priority++));
@@ -2248,7 +2576,7 @@ namespace platf::linux_private_display {
           return false;
         }
         return !entry.owned_client ||
-               (output->value("currentModeId", std::string {}) == entry.mode_id &&
+               (mode_id_matches(output->value("currentModeId", std::string {}), entry.mode_id) &&
                 std::abs(output->value("scale", 1.0) - entry.scale) < 0.01);
       });
     };
@@ -2407,7 +2735,10 @@ namespace platf::linux_private_display {
     }
     const auto output_name = reservation->second;
     if (const auto configuration = query_configuration()) {
-      remember_scale(manager, reservation->first, find_output(*configuration, output_name));
+      if (!manager.newly_connected_reservations.contains(reservation->first)) {
+        remember_scale(manager, reservation->first, find_output(*configuration, output_name));
+      }
+      persist_observed_remote_placements_async(collect_observed_remote_placements(manager, *configuration));
     }
     const bool still_reserved = std::ranges::any_of(manager.reservations, [&](const auto &entry) {
       return entry.first != reservation->first && entry.second == output_name;
