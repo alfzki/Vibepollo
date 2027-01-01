@@ -12,7 +12,9 @@
 
 // lib includes
 #include <ffnvcodec/dynlink_loader.h>
-#include <NvFBC.h>
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
+  #include <NvFBC.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -126,10 +128,12 @@ namespace cuda {
     bool active_ {false};
   };
 
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
   class img_t: public platf::img_t {
   public:
     tex_t tex;
   };
+#endif
 
   int init() {
     std::lock_guard lock {cdf_init_mutex};
@@ -152,6 +156,7 @@ namespace cuda {
     return 0;
   }
 
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
   class cuda_t: public platf::avcodec_encode_device_t {
   public:
     int init(int in_width, int in_height) {
@@ -280,6 +285,7 @@ namespace cuda {
       return sws.convert(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(((img_t *) &img)->tex), stream.get());
     }
   };
+#endif  // defined(SUNSHINE_BUILD_CUDA_KERNELS)
 
   /**
    * @brief Opens the DRM render node associated with the CUDA device index.
@@ -326,7 +332,7 @@ namespace cuda {
       // owning context current even on partial initialization paths.
       context_guard_t guard {cuda_context};
       if (guard && stream) {
-        CU_CHECK_IGNORE(cdf->cuStreamSynchronize(stream.get()), "Couldn't finish CUDA conversion during teardown");
+        CU_CHECK_IGNORE(cdf->cuStreamSynchronize(stream), "Couldn't finish CUDA conversion during teardown");
       }
 
       const auto raw_context = std::get<1>(ctx.el);
@@ -355,14 +361,17 @@ namespace cuda {
         if (stream && hwframe && hwframe->hw_frames_ctx) {
           auto *frames = reinterpret_cast<AVHWFramesContext *>(hwframe->hw_frames_ctx->data);
           auto *device = reinterpret_cast<AVCUDADeviceContext *>(frames->device_ctx->hwctx);
-          if (device->stream == stream.get()) {
+          if (device->stream == stream) {
             device->stream = nullptr;
           }
         }
-        stream.reset();
+        if (stream) {
+          CU_CHECK_IGNORE(cdf->cuStreamDestroy(stream), "Couldn't destroy cuda stream");
+          stream = nullptr;
+        }
       } else {
         // Do not pass a stream from an unavailable context to another one.
-        (void) stream.release();
+        stream = nullptr;
       }
     }
 
@@ -463,17 +472,14 @@ namespace cuda {
         return -1;
       }
 
-      stream = make_stream();
-      if (!stream) {
-        return -1;
-      }
+      CU_CHECK(cdf->cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Couldn't create cuda stream");
 
-      cuda_ctx->stream = stream.get();
+      cuda_ctx->stream = stream;
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (rtx_hdr_active) {
         try {
-          truehdr = std::make_unique<platf::linux_truehdr::gl_converter_t>(gl::ctx, *cdf, stream.get(), SUNSHINE_TRUEHDR_RUNTIME_DIR, width, height);
+          truehdr = std::make_unique<platf::linux_truehdr::gl_converter_t>(gl::ctx, *cdf, stream, SUNSHINE_TRUEHDR_RUNTIME_DIR, width, height);
           foreground = std::make_unique<platf::rtx_hdr::foreground_t>();
         } catch (const std::exception &exception) {
           BOOST_LOG(error) << exception.what();
@@ -505,7 +511,7 @@ namespace cuda {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
         rgb = egl::create_blank(img);
       } else if (descriptor.sequence > sequence) {
-        auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
+        auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd, descriptor.capture_render_device);
         if (!rgb_opt) {
           return -1;
         }
@@ -537,7 +543,7 @@ namespace cuda {
 
       // Map the GL textures to read for CUDA
       CUgraphicsResource resources[2] = {y_res.get(), uv_res.get()};
-      graphics_mapping_t mapping {*cdf, resources, 2, stream.get()};
+      graphics_mapping_t mapping {*cdf, resources, 2, stream};
       CU_CHECK(mapping.map(), "Couldn't map GL textures in CUDA");
 
       // Copy from the GL textures to the target CUDA frame
@@ -552,7 +558,7 @@ namespace cuda {
         cpy.WidthInBytes = (frame->width * fmt_desc->comp[i].step) >> (i ? fmt_desc->log2_chroma_w : 0);
         cpy.Height = frame->height >> (i ? fmt_desc->log2_chroma_h : 0);
 
-        CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
+        CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream), "Couldn't copy texture to CUDA frame");
       }
 
       // Unmap the textures to allow modification from GL again
@@ -573,7 +579,7 @@ namespace cuda {
     egl::ctx_t ctx;
 
     // This must be destroyed before display_t
-    stream_t stream;
+    CUstream stream {};
     frame_t hwframe;
 
     egl::sws_t sws;
@@ -820,7 +826,7 @@ namespace cuda {
       if (descriptor.sequence == 0) {
         rgb = egl::create_blank(img);
       } else if (descriptor.sequence > sequence) {
-        auto imported = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
+        auto imported = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd, descriptor.capture_render_device);
         if (!imported) {
           return -1;
         }
@@ -1004,6 +1010,7 @@ namespace cuda {
   };
 
   std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(int width, int height, bool vram) {
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
     if (init()) {
       return nullptr;
     }
@@ -1021,6 +1028,13 @@ namespace cuda {
     }
 
     return cuda;
+#else
+    (void) width;
+    (void) height;
+    (void) vram;
+    BOOST_LOG(warning) << "CUDA RAM/NvFBC conversion requires CUDA kernels (nvcc); use KMS/Wayland GL->CUDA NVENC instead"sv;
+    return nullptr;
+#endif
   }
 
   /**
@@ -1071,6 +1085,7 @@ namespace cuda {
     return std::make_shared<synthetic_cuda_display_t>(config, true);
   }
 
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
   namespace nvfbc {
     static PNVFBCCREATEINSTANCE createInstance {};
     static NVFBC_API_FUNCTION_LIST func {NVFBC_VERSION};
@@ -1535,10 +1550,12 @@ namespace cuda {
       NVFBC_CREATE_CAPTURE_SESSION_PARAMS capture_params;
     };
   }  // namespace nvfbc
+#endif  // defined(SUNSHINE_BUILD_CUDA_KERNELS)
 }  // namespace cuda
 
 namespace platf {
   std::shared_ptr<display_t> nvfbc_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
     if (hwdevice_type != mem_type_e::cuda) {
       BOOST_LOG(error) << "Could not initialize nvfbc display with the given hw device type"sv;
       return nullptr;
@@ -1551,9 +1568,17 @@ namespace platf {
     }
 
     return display;
+#else
+    (void) hwdevice_type;
+    (void) display_name;
+    (void) config;
+    BOOST_LOG(warning) << "NvFBC capture requires CUDA kernels (nvcc) at build time"sv;
+    return nullptr;
+#endif
   }
 
   std::vector<std::string> nvfbc_display_names() {
+#if defined(SUNSHINE_BUILD_CUDA_KERNELS)
     if (cuda::init() || cuda::nvfbc::init()) {
       return {};
     }
@@ -1589,5 +1614,8 @@ namespace platf {
     }
 
     return display_names;
+#else
+    return {};
+#endif
   }
 }  // namespace platf

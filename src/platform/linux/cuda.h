@@ -64,6 +64,7 @@ namespace cuda {
   int init();
 }  // namespace cuda
 
+  #if defined(SUNSHINE_BUILD_CUDA_KERNELS)
 typedef struct cudaArray *cudaArray_t;
 
   #if !defined(__CUDACC__)
@@ -148,5 +149,6 @@ namespace cuda {
     float scale;
   };
 }  // namespace cuda
+  #endif
 
 #endif

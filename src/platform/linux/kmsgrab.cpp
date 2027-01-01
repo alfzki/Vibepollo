@@ -36,6 +36,7 @@
 #include "src/config.h"
 #include "src/drm_timing_trace.h"
 #include "src/logging.h"
+#include "src/nvenc/nvenc_config.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
 #include "src/utility.h"
@@ -844,7 +845,8 @@ namespace platf {
           // import path unless NVENC was explicitly selected by the user.
           if (mem_type == mem_type_e::cuda && !card.supports_cuda_import()) {
             BOOST_LOG(debug) << file << " does not support CUDA framebuffer import"sv;
-            if (config::video.encoder != "nvenc" && config::video.encoder != "nvenc_legacy") {
+            const auto canonical_encoder = nvenc::canonical_encoder_name(config::video.encoder);
+            if (canonical_encoder != "nvenc" && canonical_encoder != "nvenc_legacy") {
               continue;
             }
           }
@@ -2611,7 +2613,8 @@ namespace platf {
       // import path unless NVENC was explicitly selected by the user.
       if (hwdevice_type == mem_type_e::cuda && !card.supports_cuda_import()) {
         BOOST_LOG(debug) << file << " does not support CUDA framebuffer import"sv;
-        if (config::video.encoder == "nvenc" || config::video.encoder == "nvenc_legacy") {
+        const auto canonical_encoder = nvenc::canonical_encoder_name(config::video.encoder);
+        if (canonical_encoder == "nvenc" || canonical_encoder == "nvenc_legacy") {
           BOOST_LOG(warning) << "Using NVENC with your display connected to a different GPU may not work properly!"sv;
         } else {
           continue;

@@ -20,6 +20,7 @@ if(SUNSHINE_REQUIRE_CUDA_PASCAL AND NOT SUNSHINE_ENABLE_CUDA)
     message(FATAL_ERROR "Pascal-compatible release packages require SUNSHINE_ENABLE_CUDA=ON.")
 endif()
 set(CUDA_FOUND OFF)
+set(SUNSHINE_CUDA_DRIVER_API OFF)
 if(${SUNSHINE_ENABLE_CUDA})
     include(CheckLanguage)
     check_language(CUDA)
@@ -29,6 +30,14 @@ if(${SUNSHINE_ENABLE_CUDA})
         enable_language(CUDA)
 
         include("${CMAKE_CURRENT_LIST_DIR}/cuda_architectures.cmake")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/third-party/nv-codec-headers/include/ffnvcodec/dynlink_loader.h"
+           AND NOT SUNSHINE_REQUIRE_CUDA_PASCAL)
+        # Modern Linux Wayland/KMS NVENC (native NVENC and FFmpeg NVENC via GL
+        # shaders + CUDA Driver API) loads libcuda.so.1 and libnvidia-encode.so.1
+        # dynamically at runtime via vendored nv-codec-headers, without needing
+        # nvcc or cuda.cu kernels (which are only required for legacy RAM/NvFBC).
+        set(SUNSHINE_CUDA_DRIVER_API ON)
+        message(STATUS "CUDA compiler (nvcc) not found; enabling driver-API Linux NVENC without cuda.cu kernels.")
     elseif(CUDA_FAIL_ON_MISSING OR SUNSHINE_REQUIRE_CUDA_PASCAL)
         message(FATAL_ERROR
                 "CUDA not found.
@@ -36,13 +45,18 @@ if(${SUNSHINE_ENABLE_CUDA})
         )
     endif()
 endif()
-if(CUDA_FOUND)
-    include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvfbc")
+if(CUDA_FOUND OR SUNSHINE_CUDA_DRIVER_API)
     list(APPEND PLATFORM_TARGET_FILES
             "${CMAKE_SOURCE_DIR}/src/platform/linux/cuda.h"
-            "${CMAKE_SOURCE_DIR}/src/platform/linux/cuda.cu"
-            "${CMAKE_SOURCE_DIR}/src/platform/linux/cuda.cpp"
-            "${CMAKE_SOURCE_DIR}/third-party/nvfbc/NvFBC.h")
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/cuda.cpp")
+
+    if(CUDA_FOUND)
+        include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvfbc")
+        list(APPEND PLATFORM_TARGET_FILES
+                "${CMAKE_SOURCE_DIR}/src/platform/linux/cuda.cu"
+                "${CMAKE_SOURCE_DIR}/third-party/nvfbc/NvFBC.h")
+        add_compile_definitions(SUNSHINE_BUILD_CUDA_KERNELS)
+    endif()
 
     add_compile_definitions(SUNSHINE_BUILD_CUDA)
 endif()
@@ -303,6 +317,7 @@ elseif(${SUNSHINE_ENABLE_KWIN} AND NOT WAYLAND_FOUND)
 endif()
 
 if(NOT ${CUDA_FOUND}
+        AND NOT ${SUNSHINE_CUDA_DRIVER_API}
         AND NOT (${LIBDRM_FOUND} AND ${LIBCAP_FOUND})
         AND NOT ${LIBVA_FOUND}
         AND NOT ${KWIN_FOUND}
